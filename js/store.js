@@ -87,11 +87,11 @@ export class GraphStore {
   login() { return this.msal.loginRedirect({ scopes: this.scopes, prompt: "select_account" }); }
   logout() { return this.msal.logoutRedirect({ account: this.account }); }
 
-  async token() {
+  async token(scopes = this.scopes) {
     try {
-      return (await this.msal.acquireTokenSilent({ scopes: this.scopes, account: this.account })).accessToken;
+      return (await this.msal.acquireTokenSilent({ scopes, account: this.account })).accessToken;
     } catch (e) {
-      if (e instanceof msal.InteractionRequiredAuthError) { await this.msal.acquireTokenRedirect({ scopes: this.scopes }); }
+      if (e instanceof msal.InteractionRequiredAuthError) { await this.msal.acquireTokenRedirect({ scopes }); }
       throw e;
     }
   }

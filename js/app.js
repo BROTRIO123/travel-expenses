@@ -1,7 +1,7 @@
 import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, totals, period, sortedExpenses, rateOf, reimbursableNIS,
   fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
 import { LocalStore, GraphStore } from "./store.js";
-import { readReceipt, compressImage } from "./ocr.js";
+import { readReceipt, compressImage, setAzure } from "./ocr.js";
 import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchBoiRate } from "./rates.js";
 
@@ -232,9 +232,10 @@ async function addFiles(trip, files) {
     try {
       if (!isPdf) blob = await compressImage(file);
       const r = await readReceipt(file, m => {
-        if (m.status === "recognizing text") busy(`${label}מזהה טקסט ${Math.round((m.progress || 0) * 100)}%`);
+        if (m.status === "azure") busy(label + "מזהה את הקבלה ב-Azure…");
+        else if (m.status === "recognizing text") busy(`${label}מזהה טקסט ${Math.round((m.progress || 0) * 100)}%`);
         else if (m.status) busy(label + ({ "loading language traineddata": "טוען מילון שפות (פעם ראשונה בלבד)…", "initializing api": "מאתחל זיהוי טקסט…" }[m.status] || m.status));
-      });
+      }, { compressed: isPdf ? null : blob, onAzureError: azureFallbackNotice });
       e.date = r.date || ""; e.amount = r.amount; e.merchant = r.merchant; e.category = r.category; e.description = r.description;
       if (r.currency) e.currency = r.currency;
       e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
@@ -270,7 +271,7 @@ async function renderExpense(tripId, eid) {
         ${locked ? "" : `<label class="btn small">${e.file ? "החלף קובץ" : "צרף קבלה"}<input type="file" accept="image/*,application/pdf" hidden id="att"></label>`}
       </div>
       <form class="card form" id="ef">
-        ${e.ocr ? `<p class="muted small">${e.ocr.source === "pdf-text" ? "הנתונים נקראו מטקסט ה-PDF." : `הנתונים זוהו בסריקה (ודאות ${e.ocr.confidence ?? "?"}%).`} בדוק ותקן לפני שמירה.</p>` : ""}
+        ${e.ocr ? `<p class="muted small">${e.ocr.source === "pdf-text" ? "הנתונים נקראו מטקסט ה-PDF." : `הנתונים זוהו ${e.ocr.source === "azure" ? "ב-Azure" : "בסריקה במכשיר"} (ודאות ${e.ocr.confidence ?? "?"}%).`} בדוק ותקן לפני שמירה.</p>` : ""}
         <div class="grid2">
           <label>סכום<input name="amount" type="number" step="0.01" min="0" inputmode="decimal" required value="${e.amount ?? ""}"></label>
           <label>מטבע<select name="currency">${currencies.map(c => `<option ${c === e.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
@@ -310,7 +311,7 @@ async function renderExpense(tripId, eid) {
     busy("קורא את הקבלה…");
     try {
       const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
-      const r = await readReceipt(f, m => m.status === "recognizing text" && busy(`מזהה טקסט ${Math.round(m.progress * 100)}%`));
+      const r = await readReceipt(f, m => m.status === "azure" ? busy("מזהה את הקבלה ב-Azure…") : m.status === "recognizing text" && busy(`מזהה טקסט ${Math.round(m.progress * 100)}%`), { onAzureError: azureFallbackNotice });
       newFile = { blob: isPdf ? f : await compressImage(f), isPdf, original: f.name };
       if (!form.amount.value && r.amount) form.amount.value = r.amount;
       if (!form.date.value && r.date) form.date.value = r.date;
@@ -439,10 +440,48 @@ function renderSettings() {
     <div class="card">
       <p><b>מצב עבודה:</b> ${local ? "הדגמה מקומית. הנתונים נשמרים רק בדפדפן הזה, ולא מגיעים להנהלת חשבונות." : `מחובר כ-${esc(state.user?.name)} (${esc(state.user?.email)})`}</p>
       <p><b>אחסון:</b> ${local ? "IndexedDB בדפדפן" : cfg.storage === "sharepoint" ? `ספריית SharePoint, תיקייה "${esc(cfg.rootFolder)}"` : `OneDrive, תיקייה "${esc(cfg.rootFolder)}"`}</p>
-      <p><b>זיהוי קבלות:</b> מתבצע במכשיר עצמו. שום קבלה לא נשלחת לשירות חיצוני.</p>
+      <p><b>זיהוי קבלות:</b> ${azureStatus()}</p>
+      <p class="muted small">חשבוניות PDF עם טקסט (למשל מהמייל) נקראות תמיד במכשיר, בלי שימוש במכסת Azure.</p>
       ${local ? `<p class="muted small">לחיבור ל-Microsoft 365 יש למלא clientId ו-tenantId בקובץ js/config.js (ראה README).</p>` : `<button class="btn" id="logout">התנתק</button>`}
-    </div>`;
+    </div>
+    ${local ? `<form class="card form" id="az">
+      <h3>בדיקת Azure במצב הדגמה</h3>
+      <p class="muted small">לבדיקה בלבד, על המכשיר הזה. המפתח נשמר בדפדפן הזה בלבד. במצב Microsoft 365 לא משתמשים במפתח: ההתחברות היא עם חשבון העובד.</p>
+      <label>Endpoint<input name="ep" dir="ltr" placeholder="https://<name>.cognitiveservices.azure.com" value="${esc(localStorage.getItem("te.azEndpoint") || "")}"></label>
+      <label>Key<input name="key" dir="ltr" type="password" autocomplete="off" value="${esc(localStorage.getItem("te.azKey") || "")}"></label>
+      <div class="actions"><button class="btn primary">שמור</button><button class="btn" type="button" id="azclear">נקה</button></div>
+    </form>` : ""}`;
+  const az = $("#az");
+  if (az) {
+    az.onsubmit = e => { e.preventDefault(); localStorage.setItem("te.azEndpoint", az.ep.value.trim()); localStorage.setItem("te.azKey", az.key.value.trim()); configureAzure(); toast("נשמר"); renderSettings(); };
+    $("#azclear").onclick = () => { localStorage.removeItem("te.azEndpoint"); localStorage.removeItem("te.azKey"); configureAzure(); renderSettings(); };
+  }
   if (!local) $("#logout").onclick = () => state.store.logout();
+}
+
+/* ---------------- Azure OCR ---------------- */
+const COG_SCOPE = ["https://cognitiveservices.azure.com/.default"];
+let azureMode = null;
+function configureAzure() {
+  azureMode = null;
+  if (state.store.kind === "graph" && cfg.azureOcrEndpoint && state.user) {
+    azureMode = "entra";
+    setAzure({ endpoint: cfg.azureOcrEndpoint, authHeaders: async () => ({ Authorization: `Bearer ${await state.store.token(COG_SCOPE)}` }) });
+  } else if (state.store.kind === "local" && localStorage.getItem("te.azEndpoint") && localStorage.getItem("te.azKey")) {
+    azureMode = "key";
+    setAzure({ endpoint: localStorage.getItem("te.azEndpoint"), authHeaders: async () => ({ "Ocp-Apim-Subscription-Key": localStorage.getItem("te.azKey") }) });
+  } else setAzure(null);
+}
+function azureStatus() {
+  if (azureMode === "entra") return "Azure AI Document Intelligence, עם חשבון Microsoft 365 שלך. אם Azure לא זמין או שהמכסה החודשית נגמרה, הזיהוי עובר אוטומטית למכשיר.";
+  if (azureMode === "key") return "Azure AI Document Intelligence (מפתח בדיקה). גיבוי: זיהוי במכשיר.";
+  return "במכשיר עצמו בלבד. שום קבלה לא נשלחת לשירות חיצוני.";
+}
+let azureWarned = false;
+function azureFallbackNotice(e) {
+  if (azureWarned) return;
+  azureWarned = true;
+  toast((/Azure (403|429)/.test(e.message) ? "מכסת Azure החודשית נגמרה או שאין הרשאה." : "Azure לא זמין.") + " עברתי לזיהוי במכשיר.", "err");
 }
 
 /* ---------------- boot ---------------- */
@@ -454,6 +493,7 @@ async function boot() {
     const r = await state.store.init();
     state.user = r.user; state.needsLogin = !!r.needsLogin;
   } catch (e) { fail(e); }
+  configureAzure();
   $("#mode").textContent = graph ? (state.user ? state.user.name : "") : "מצב הדגמה";
   $("#mode").classList.toggle("demo", !graph);
   if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});

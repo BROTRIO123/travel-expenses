@@ -5,6 +5,7 @@
 // The result is only a suggestion: the user confirms it on the review screen.
 
 import * as pdfjs from "../vendor/pdfjs/pdf.min.mjs";
+import { analyzeReceipt } from "./azure-ocr.js";
 pdfjs.GlobalWorkerOptions.workerSrc = new URL("../vendor/pdfjs/pdf.worker.min.mjs", import.meta.url).href;
 export { pdfjs };
 
@@ -83,26 +84,49 @@ async function pdfText(pdf) {
 }
 
 /* ---------- main entry ---------- */
-export async function readReceipt(file, onProgress) {
+// Optional cloud OCR, set by the app: { endpoint, authHeaders: async () => ({...}) }
+let azure = null;
+export function setAzure(a) { azure = a && a.endpoint ? a : null; }
+
+const AZURE_MAX = 4 * 1024 * 1024;   // free tier (F0) file size limit
+
+export async function readReceipt(file, onProgress, opts = {}) {
   const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name || "");
-  let text = "", source = "", confidence = null;
+  let pdf = null;
   if (isPdf) {
-    const pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
-    text = await pdfText(pdf);
-    source = "pdf-text";
-    if (text.replace(/\s/g, "").length < 25) {           // scanned PDF, no text layer
-      onProgress?.({ status: "ממיר PDF לתמונה" });
-      const c = grayscale(await renderPdfPage(pdf, 1, 2.2));
-      ({ text, confidence } = await runOcr(c, onProgress));
-      source = "ocr";
-    }
-  } else {
-    const img = await loadImage(file);
-    const c = grayscale(toCanvas(img, 2200));
-    ({ text, confidence } = await runOcr(c, onProgress));
-    source = "ocr";
+    pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    const text = await pdfText(pdf);
+    // E-mailed invoices carry a text layer: read it locally, no OCR and no cloud quota used
+    if (text.replace(/\s/g, "").length >= 25) return { text, source: "pdf-text", confidence: null, ...parseReceipt(text) };
   }
-  return { text, source, confidence, ...parseReceipt(text) };
+  if (azure) {
+    try {
+      let blob = isPdf ? file : (opts.compressed || await compressImage(file));
+      if (isPdf && blob.size > AZURE_MAX) {          // large scanned PDF: send page 1 as an image
+        const c = await renderPdfPage(pdf, 1, 2);
+        blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.8));
+      }
+      const a = await analyzeReceipt(azure.endpoint, azure.authHeaders, blob, onProgress);
+      const local = parseReceipt(a.text);        // fills anything the model did not return
+      const category = guessCategory(a.text + "\n" + a.merchant) !== "misc" ? guessCategory(a.text + "\n" + a.merchant) : (a.categoryHint || "misc");
+      return {
+        text: a.text, source: "azure", confidence: a.confidence,
+        date: a.date || local.date, amount: a.amount ?? local.amount, currency: a.currency || local.currency,
+        merchant: (a.merchant || local.merchant).replace(/\s+/g, " ").slice(0, 40), category, description: DESC_HE[category]
+      };
+    } catch (e) {
+      console.warn("Azure OCR failed, using on-device OCR", e);
+      opts.onAzureError?.(e);
+    }
+  }
+  let text, confidence;
+  if (isPdf) {
+    onProgress?.({ status: "ממיר PDF לתמונה" });
+    ({ text, confidence } = await runOcr(grayscale(await renderPdfPage(pdf, 1, 2.2)), onProgress));
+  } else {
+    ({ text, confidence } = await runOcr(grayscale(toCanvas(await loadImage(file), 2200)), onProgress));
+  }
+  return { text, source: "ocr", confidence, ...parseReceipt(text) };
 }
 
 async function runOcr(canvas, onProgress) {
