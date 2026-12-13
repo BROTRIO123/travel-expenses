@@ -134,6 +134,8 @@ async function renderTripForm(id) {
       </div>
     </form>`;
   const form = $("#tf");
+  const syncMin = () => { form.endDate.min = form.startDate.value || ""; if (form.endDate.value && form.startDate.value && form.endDate.value < form.startDate.value) form.endDate.value = form.startDate.value; };
+  form.startDate.onchange = syncMin; syncMin();
   const syncRates = () => $$("[data-rate]", form).forEach(i => { trip.rates[i.dataset.rate] = i.value === "" ? null : parseFloat(i.value); });
   const redraw = () => { syncRates(); $("#rates").innerHTML = rateRows(); };
   $("#addcur").onchange = e => { const c = e.target.value; if (c && !(c in trip.rates)) { syncRates(); trip.rates[c] = null; redraw(); } e.target.value = ""; };
@@ -159,6 +161,7 @@ async function renderTripForm(id) {
     e.preventDefault();
     syncRates();
     const f = Object.fromEntries(new FormData(form));
+    if (f.startDate && f.endDate && f.endDate < f.startDate) return toast("תאריך הסיום לא יכול להיות לפני תאריך ההתחלה", "err");
     Object.assign(trip, { name: f.name.trim(), purpose: f.purpose.trim(), destination: f.destination.trim(), startDate: f.startDate, endDate: f.endDate,
       employee: f.employee.trim(), department: f.department.trim(), ratesNote: f.ratesNote.trim(),
       perDiem: { amount: parseFloat(f.pdAmount) || 0, currency: f.pdCurrency } });

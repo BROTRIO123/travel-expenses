@@ -72,8 +72,8 @@ export async function appendReceipts(container, trip, store, onProgress) {
   for (const e of list) {
     onProgress?.(++i, list.length);
     let blob;
-    try { blob = await store.getFile(trip, e.file.ref); } catch { blob = null; }
-    const cap = `#${String(e.seq).padStart(2, "0")} · ${fmtDate(e.date)} · ${esc(e.merchant || e.description)} · ${fmtMoney(e.amount)} ${esc(e.currency)} · ${catById(e.category).en} · ${payById(e.payment).en}`;
+    try { blob = await store.getFile(trip, e.file.ref); } catch (err) { console.warn(err); blob = null; }
+    const cap = `#${String(e.seq).padStart(2, "0")} · ${fmtDate(e.date)} · <bdi>${esc(e.merchant || e.description)}</bdi> · ${fmtMoney(e.amount)} ${esc(e.currency)} · ${catById(e.category).en} · ${payById(e.payment).en}`;
     const imgs = [];
     if (!blob) imgs.push(null);
     else if (blob.type === "application/pdf" || /\.pdf$/i.test(e.file.name)) {
@@ -87,7 +87,7 @@ export async function appendReceipts(container, trip, store, onProgress) {
     for (const [k, src] of imgs.entries()) {
       const sec = document.createElement("section");
       sec.className = "rep-receipt";
-      sec.innerHTML = `<div class="cap" dir="auto">${cap}${imgs.length > 1 ? ` · page ${k + 1}` : ""}</div>` +
+      sec.innerHTML = `<div class="cap" dir="ltr">${cap}${imgs.length > 1 ? ` · page ${k + 1}` : ""}</div>` +
         (src == null ? `<p class="warn">File could not be loaded: ${esc(e.file.name)}</p>`
           : src.startsWith("more:") ? `<p class="muted">+${src.slice(5)} more pages in ${esc(e.file.name)}</p>`
           : `<img src="${src}" alt="">`);
@@ -95,7 +95,8 @@ export async function appendReceipts(container, trip, store, onProgress) {
     }
   }
   // wait for images so print captures them
-  await Promise.all([...container.querySelectorAll("img")].map(im => im.complete ? 0 : new Promise(r => { im.onload = im.onerror = r; })));
+  await Promise.all([...container.querySelectorAll(".rep-receipt img")].map(im => (im.complete ? Promise.resolve() : new Promise(r => { im.onload = im.onerror = r; }))
+    .then(() => { if (!im.naturalWidth) im.replaceWith(Object.assign(document.createElement("p"), { className: "warn", textContent: "The receipt image could not be displayed. Open the file in the trip folder." })); })));
 }
 
 export async function buildXlsx(trip) {

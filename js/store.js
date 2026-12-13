@@ -184,9 +184,15 @@ export class GraphStore {
   }
 
   async getFile(trip, ref) {
-    const it = await this.api(`${this.drive}/items/${ref}?$select=id,file,@microsoft.graph.downloadUrl`);
-    const r = await fetch(it["@microsoft.graph.downloadUrl"]);
-    return await r.blob();
+    // The pre-authenticated download link is not always returned when $select is used, so ask for the full item.
+    const it = await this.api(`${this.drive}/items/${ref}`);
+    const url = it["@microsoft.graph.downloadUrl"];
+    const r = url ? await fetch(url) : await this.api(`${this.drive}/items/${ref}/content`, { raw: true });
+    if (!r.ok) throw new Error(`הורדת הקובץ נכשלה (${r.status})`);
+    const blob = await r.blob();
+    // OneDrive may answer with a generic content type; set the real one from the file so images and PDFs render
+    const mime = it.file?.mimeType || (/\.pdf$/i.test(it.name) ? "application/pdf" : /\.jpe?g$/i.test(it.name) ? "image/jpeg" : blob.type);
+    return blob.type === mime ? blob : new Blob([blob], { type: mime });
   }
 
   async renameFile(trip, ref, name) {

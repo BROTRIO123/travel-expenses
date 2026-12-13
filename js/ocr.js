@@ -42,11 +42,14 @@ function toCanvas(src, maxSide) {
   return c;
 }
 
-// Phone photos are 3-8 MB. Keep a readable copy around 0.3-0.8 MB.
+// Phone photos are 3-8 MB. Keep a readable copy of about 0.2-0.5 MB: at most ~2 megapixels
+// (e.g. 1630x1225 for a 12 MP photo), so long narrow receipts keep enough height for small print.
+const MAX_PIXELS = 2.0e6, MAX_SIDE = 2400;
 export async function compressImage(blob) {
   const img = await loadImage(blob);
-  const c = toCanvas(img, 2000);
-  return await new Promise(r => c.toBlob(r, "image/jpeg", 0.82));
+  const k = Math.min(1, Math.sqrt(MAX_PIXELS / (img.width * img.height)), MAX_SIDE / Math.max(img.width, img.height));
+  const c = toCanvas(img, Math.round(Math.max(img.width, img.height) * k));
+  return await new Promise(r => c.toBlob(r, "image/jpeg", 0.72));
 }
 
 function grayscale(c) {
