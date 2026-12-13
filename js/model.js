@@ -1,0 +1,154 @@
+// Data model and calculations. Mirrors the columns and formulas of the existing Excel report.
+
+export const CATEGORIES = [
+  { id: "airfare",    he: "טיסות",                          en: "Airfare" },
+  { id: "hotel",      he: "מלון",                           en: "Hotel" },
+  { id: "ground",     he: "תחבורה (דלק, רכב שכור, מונית, רכבת)", en: "Ground Transportation (Gas, Rental Car, Taxi)" },
+  { id: "meals",      he: "ארוחות וטיפים",                   en: "Meals & Tips" },
+  { id: "conference", he: "כנסים וסמינרים",                  en: "Conferences and Seminars" },
+  { id: "misc",       he: "שונות",                          en: "Miscellaneous" }
+];
+
+export const PAYMENTS = [
+  { id: "company",  he: "כרטיס אשראי של החברה",       en: "Company Credit Card" },
+  { id: "personal", he: "מזומן / כרטיס אשראי פרטי",    en: "Cash / Personal Credit card" }
+];
+
+export const COMMON_CURRENCIES = ["EUR", "USD", "NIS", "GBP", "CHF", "NOK", "SEK", "DKK", "PLN", "CZK", "SGD", "JPY", "CNY", "HKD", "AED", "TRY", "CAD", "AUD", "INR", "KRW"];
+
+export const catById = id => CATEGORIES.find(c => c.id === id) || CATEGORIES[5];
+export const payById = id => PAYMENTS.find(p => p.id === id) || PAYMENTS[0];
+
+export function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+export function newTrip(cfg, employee) {
+  return {
+    id: uid(),
+    version: 1,
+    name: "",
+    purpose: "",
+    destination: "",
+    employee: employee || "",
+    department: cfg.department || "",
+    startDate: "",
+    endDate: "",
+    rates: { ...(cfg.defaultRates || { NIS: 1 }) },
+    ratesNote: "",
+    perDiem: { amount: 0, currency: "USD" },
+    status: "open",          // open | submitted
+    submittedAt: null,
+    authorizedBy: "",
+    nextSeq: 1,
+    expenses: [],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+}
+
+export function newExpense(trip) {
+  return {
+    id: uid(),
+    seq: null,               // receipt number, assigned on first save, never reused
+    date: "",
+    description: "",
+    merchant: "",
+    category: "misc",
+    amount: null,
+    currency: guessTripCurrency(trip),
+    payment: "company",
+    file: null,              // { name, mime, ref }  ref = storage-specific id
+    needsReview: false,
+    ocr: null,               // { source, confidence } info only
+    createdAt: new Date().toISOString()
+  };
+}
+
+export function guessTripCurrency(trip) {
+  // Most used non-NIS currency in the trip, else first non-NIS rate, else EUR
+  const counts = {};
+  for (const e of trip.expenses) if (e.currency && e.currency !== "NIS") counts[e.currency] = (counts[e.currency] || 0) + 1;
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+  if (top) return top[0];
+  const r = Object.keys(trip.rates || {}).find(c => c !== "NIS");
+  return r || "EUR";
+}
+
+export function rateOf(trip, currency) {
+  if (currency === "NIS" || currency === "ILS") return 1;
+  const r = trip.rates?.[currency];
+  return typeof r === "number" && r > 0 ? r : null;
+}
+
+// Same rule as the Excel: column N is blank for company card, amount*rate otherwise.
+export function reimbursableNIS(trip, e) {
+  if (e.payment === "company") return 0;
+  const r = rateOf(trip, e.currency);
+  return r == null || e.amount == null ? 0 : round2(e.amount * r);
+}
+
+export function totals(trip) {
+  const byCat = Object.fromEntries(CATEGORIES.map(c => [c.id, 0]));   // in NIS, all payment methods
+  let reimb = 0, companyNIS = 0, missingRates = new Set(), needsReview = 0;
+  for (const e of trip.expenses) {
+    const r = rateOf(trip, e.currency);
+    if (r == null) missingRates.add(e.currency);
+    if (e.needsReview) needsReview++;
+    const nis = r == null || e.amount == null ? 0 : e.amount * r;
+    byCat[e.category] = (byCat[e.category] || 0) + nis;
+    if (e.payment === "company") companyNIS += nis; else reimb += nis;
+  }
+  const pdRate = rateOf(trip, trip.perDiem?.currency || "NIS") || 0;
+  const perDiemNIS = (trip.perDiem?.amount || 0) * pdRate;
+  return {
+    byCat: Object.fromEntries(Object.entries(byCat).map(([k, v]) => [k, round2(v)])),
+    reimbursableNIS: round2(reimb),
+    companyNIS: round2(companyNIS),
+    perDiemNIS: round2(perDiemNIS),
+    dueNIS: round2(reimb - perDiemNIS),
+    missingRates: [...missingRates],
+    needsReview
+  };
+}
+
+export function period(trip) {
+  const ds = trip.expenses.map(e => e.date).filter(Boolean).sort();
+  // Like the Excel (MIN/MAX of expense dates), widened by the trip dates when given
+  const all = [trip.startDate, trip.endDate, ...ds].filter(Boolean).sort();
+  const from = all[0] || "";
+  const to = all[all.length - 1] || "";
+  return { from, to };
+}
+
+export function sortedExpenses(trip) {
+  return [...trip.expenses].sort((a, b) => (a.date || "9999").localeCompare(b.date || "9999") || (a.seq || 0) - (b.seq || 0));
+}
+
+export const round2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+
+export function fmtMoney(n, digits = 2) {
+  if (n == null || n === "" || isNaN(n)) return "";
+  return Number(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+export function fmtDate(iso) {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y.slice(2)}`;
+}
+
+// File name for a receipt: "03_2026-09-02_Kaufland_10.93 EUR.pdf"
+export function receiptFileName(e, ext) {
+  const clean = s => (s || "").replace(/[\\/:*?"<>|#%&{}~]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+  const who = clean(e.merchant) || clean(e.description) || catById(e.category).en.split(" ")[0];
+  const amt = e.amount != null ? `${fmtMoney(e.amount).replace(/,/g, "")} ${e.currency}` : "";
+  const num = String(e.seq).padStart(2, "0");
+  return [num, e.date || "no-date", who, amt].filter(Boolean).join("_") + "." + ext;
+}
+
+export function tripFolderName(trip) {
+  const clean = s => (s || "").replace(/[\\/:*?"<>|#%&{}~]+/g, " ").replace(/\s+/g, " ").trim();
+  const base = clean(trip.name) || "Trip";
+  return `${base} (${trip.id.slice(-5)})`;
+}

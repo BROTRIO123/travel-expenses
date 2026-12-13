@@ -1,0 +1,462 @@
+import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, totals, period, sortedExpenses, rateOf, reimbursableNIS,
+  fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
+import { LocalStore, GraphStore } from "./store.js";
+import { readReceipt, compressImage } from "./ocr.js";
+import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
+import { fetchBoiRate } from "./rates.js";
+
+const cfg = window.APP_CONFIG;
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const view = $("#view");
+
+const state = { store: null, user: null, trips: new Map(), loaded: false };
+let queue = Promise.resolve();                 // serialises writes
+const enqueue = fn => (queue = queue.then(fn, fn));
+
+/* ---------------- UI helpers ---------------- */
+function toast(msg, kind = "") {
+  const t = document.createElement("div");
+  t.className = "toast " + kind; t.textContent = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => t.remove(), kind === "err" ? 7000 : 3500);
+}
+function busy(msg) {
+  const b = $("#busy");
+  if (msg === false) { b.hidden = true; return; }
+  b.hidden = false; $("#busy-msg").textContent = msg;
+}
+const go = h => { location.hash = h; };
+const fail = e => { console.error(e); busy(false); toast(e.message || String(e), "err"); };
+
+async function loadTrips(force) {
+  if (state.loaded && !force) return;
+  const list = await state.store.listTrips();
+  state.trips = new Map(list.map(t => [t.id, t]));
+  state.loaded = true;
+}
+async function getTrip(id) {
+  await loadTrips();
+  const t = state.trips.get(id);
+  if (!t) throw new Error("הנסיעה לא נמצאה");
+  return t;
+}
+async function saveTrip(trip) {
+  await state.store.saveTrip(trip);
+  state.trips.set(trip.id, trip);
+}
+
+/* ---------------- router ---------------- */
+async function route() {
+  const h = location.hash.replace(/^#/, "") || "/";
+  const m = h.split("/").filter(Boolean);
+  window.scrollTo(0, 0);
+  document.body.ondragover = document.body.ondragenter = e => e.preventDefault(); document.body.ondragleave = null;
+  document.body.ondrop = e => e.preventDefault();
+  try {
+    if (!state.store) return;
+    if (state.needsLogin) return renderLogin();
+    if (m[0] === "trip" && m[1] === "new") return await renderTripForm(null);
+    if (m[0] === "trip" && m[2] === "edit") return await renderTripForm(m[1]);
+    if (m[0] === "trip" && m[2] === "expense") return await renderExpense(m[1], m[3]);
+    if (m[0] === "trip" && m[2] === "report") return await renderReport(m[1]);
+    if (m[0] === "trip") return await renderTrip(m[1]);
+    if (m[0] === "settings") return renderSettings();
+    return await renderHome();
+  } catch (e) { fail(e); view.innerHTML = `<div class="card"><p>${esc(e.message)}</p><a class="btn" href="#/">חזרה</a></div>`; }
+}
+
+/* ---------------- screens ---------------- */
+function renderLogin() {
+  view.innerHTML = `<div class="card center">
+    <h2>כניסה</h2>
+    <p>התחבר עם חשבון Microsoft 365 של החברה. הקבלות והדו"חות נשמרים ב-${cfg.storage === "sharepoint" ? "ספריית SharePoint של החברה" : "OneDrive שלך"}.</p>
+    <button class="btn primary big" id="login">כניסה עם Microsoft</button></div>`;
+  $("#login").onclick = () => state.store.login().catch(fail);
+}
+
+async function renderHome() {
+  busy("טוען נסיעות…");
+  await loadTrips(true);
+  busy(false);
+  const trips = [...state.trips.values()].sort((a, b) => (b.startDate || b.createdAt).localeCompare(a.startDate || a.createdAt));
+  view.innerHTML = `
+    <div class="bar"><h2>הנסיעות שלי</h2><a class="btn primary" href="#/trip/new">+ נסיעה חדשה</a></div>
+    ${trips.length ? "" : `<div class="card empty"><p>עדיין אין נסיעות.</p><p>פתח נסיעה, ואז סרוק כל קבלה ברגע שקיבלת אותה.</p></div>`}
+    <div class="trip-list">${trips.map(t => {
+      const tt = totals(t), p = period(t);
+      return `<a class="card trip" href="#/trip/${t.id}">
+        <div class="row"><b dir="auto">${esc(t.name || "ללא שם")}</b>${t.status === "submitted" ? `<span class="tag ok">הוגש</span>` : `<span class="tag">פתוח</span>`}</div>
+        <div class="muted">${esc(t.destination)} ${p.from ? `· ${fmtDate(p.from)} עד ${fmtDate(p.to)}` : ""}</div>
+        <div class="row small"><span>${t.expenses.length} הוצאות${tt.needsReview ? ` · <b class="warn">${tt.needsReview} לבדיקה</b>` : ""}</span><span>להחזר: <b>₪ ${fmtMoney(tt.dueNIS)}</b></span></div>
+      </a>`;
+    }).join("")}</div>`;
+}
+
+async function renderTripForm(id) {
+  const isNew = !id;
+  const trip = isNew ? newTrip(cfg, state.user?.name) : structuredClone(await getTrip(id));
+  const rateRows = () => Object.entries(trip.rates).filter(([c]) => c !== "NIS").map(([c, r]) => `
+    <div class="rate-row" data-cur="${c}"><span class="cur">${c}</span>
+      <input type="number" step="0.0001" min="0" inputmode="decimal" value="${r ?? ""}" data-rate="${c}" aria-label="שער ${c}">
+      <button type="button" class="btn ghost small" data-delrate="${c}" title="הסר">✕</button></div>`).join("");
+  view.innerHTML = `
+    <div class="bar"><a class="back" href="${isNew ? "#/" : `#/trip/${id}`}">→ חזרה</a><h2>${isNew ? "נסיעה חדשה" : "פרטי נסיעה"}</h2></div>
+    <form class="card form" id="tf">
+      <label>שם הנסיעה<input name="name" required value="${esc(trip.name)}" placeholder="לדוגמה: SMM Hamburg 09/26" dir="auto"></label>
+      <label>פרויקט / מטרה<input name="purpose" value="${esc(trip.purpose)}" dir="auto"></label>
+      <label>יעד<input name="destination" value="${esc(trip.destination)}" dir="auto"></label>
+      <div class="grid2">
+        <label>מתאריך<input type="date" name="startDate" value="${trip.startDate}"></label>
+        <label>עד תאריך<input type="date" name="endDate" value="${trip.endDate}"></label>
+      </div>
+      <div class="grid2">
+        <label>שם העובד<input name="employee" value="${esc(trip.employee)}" dir="auto"></label>
+        <label>מחלקה<input name="department" value="${esc(trip.department)}" dir="auto"></label>
+      </div>
+      <div class="grid2">
+        <label>אש"ל שהתקבל<input type="number" step="0.01" min="0" inputmode="decimal" name="pdAmount" value="${trip.perDiem.amount || 0}"></label>
+        <label>מטבע אש"ל<select name="pdCurrency">${["USD", "EUR", "NIS", ...Object.keys(trip.rates)].filter((v, i, a) => a.indexOf(v) === i).map(c => `<option ${c === trip.perDiem.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
+      </div>
+      <fieldset><legend>שערי המרה לשקל</legend>
+        <p class="muted small">שער אחד לכל מטבע לכל הנסיעה, כמו בטופס האקסל.</p>
+        <div id="rates">${rateRows()}</div>
+        <div class="row wrap">
+          <select id="addcur"><option value="">+ הוסף מטבע</option>${COMMON_CURRENCIES.filter(c => c !== "NIS").map(c => `<option>${c}</option>`).join("")}</select>
+          <button type="button" class="btn small" id="boi">משוך שערים מבנק ישראל</button>
+        </div>
+        <label>הערה לשערים<input name="ratesNote" value="${esc(trip.ratesNote)}" placeholder="לדוגמה: שער יציג 01/09/26" dir="auto"></label>
+      </fieldset>
+      <div class="actions">
+        <button class="btn primary big" type="submit">${isNew ? "צור נסיעה" : "שמור"}</button>
+        ${isNew ? "" : `<button type="button" class="btn danger" id="del">מחק נסיעה</button>`}
+      </div>
+    </form>`;
+  const form = $("#tf");
+  const syncRates = () => $$("[data-rate]", form).forEach(i => { trip.rates[i.dataset.rate] = i.value === "" ? null : parseFloat(i.value); });
+  const redraw = () => { syncRates(); $("#rates").innerHTML = rateRows(); };
+  $("#addcur").onchange = e => { const c = e.target.value; if (c && !(c in trip.rates)) { syncRates(); trip.rates[c] = null; redraw(); } e.target.value = ""; };
+  $("#rates").onclick = e => { const c = e.target.dataset.delrate; if (c) { syncRates(); delete trip.rates[c]; redraw(); } };
+  $("#boi").onclick = async () => {
+    syncRates();
+    const d = form.startDate.value || new Date().toISOString().slice(0, 10);
+    busy("מושך שערים מבנק ישראל…");
+    const got = [], bad = [];
+    for (const c of Object.keys(trip.rates).filter(c => c !== "NIS")) {
+      try { const r = await fetchBoiRate(c, d); trip.rates[c] = +r.rate.toFixed(4); got.push(`${c} ${r.date}`); } catch (e) { bad.push(c); }
+    }
+    busy(false); redraw();
+    if (got.length) { form.ratesNote.value = `שער יציג בנק ישראל ${fmtDate(d)}`; toast("עודכן: " + got.join(", ")); }
+    if (bad.length) toast(`לא הצלחתי למשוך: ${bad.join(", ")}. אפשר להקליד ידנית.`, "err");
+  };
+  if (!isNew) $("#del").onclick = async () => {
+    if (!confirm("למחוק את הנסיעה וכל הקבלות שלה? פעולה זו אינה הפיכה.")) return;
+    busy("מוחק…");
+    try { await state.store.deleteTrip(trip); state.trips.delete(trip.id); busy(false); go("#/"); } catch (e) { fail(e); }
+  };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    syncRates();
+    const f = Object.fromEntries(new FormData(form));
+    Object.assign(trip, { name: f.name.trim(), purpose: f.purpose.trim(), destination: f.destination.trim(), startDate: f.startDate, endDate: f.endDate,
+      employee: f.employee.trim(), department: f.department.trim(), ratesNote: f.ratesNote.trim(),
+      perDiem: { amount: parseFloat(f.pdAmount) || 0, currency: f.pdCurrency } });
+    if (trip.perDiem.amount && !(trip.perDiem.currency in trip.rates) && trip.perDiem.currency !== "NIS") trip.rates[trip.perDiem.currency] = null;
+    busy("שומר…");
+    try { await enqueue(() => saveTrip(trip)); busy(false); go(`#/trip/${trip.id}`); } catch (e) { fail(e); }
+  };
+}
+
+async function renderTrip(id) {
+  const trip = await getTrip(id);
+  const t = totals(trip), p = period(trip), locked = trip.status === "submitted";
+  const rows = sortedExpenses(trip);
+  view.innerHTML = `
+    <div class="bar"><a class="back" href="#/">→ נסיעות</a><h2 dir="auto">${esc(trip.name)}</h2><a class="btn ghost small" href="#/trip/${id}/edit">עריכה</a></div>
+    <div class="card summary">
+      <div class="muted">${esc(trip.destination)} ${p.from ? `· ${fmtDate(p.from)} עד ${fmtDate(p.to)}` : ""} ${locked ? `· <span class="tag ok">הוגש ${fmtDate(trip.submittedAt.slice(0, 10))}</span>` : ""}</div>
+      <div class="kpis">
+        <div><span>להחזר לעובד</span><b>₪ ${fmtMoney(t.dueNIS)}</b></div>
+        <div><span>בכרטיס החברה</span><b>₪ ${fmtMoney(t.companyNIS)}</b></div>
+        <div><span>הוצאות</span><b>${trip.expenses.length}</b></div>
+      </div>
+      ${t.missingRates.length ? `<p class="warn">חסר שער המרה ל: ${t.missingRates.join(", ")}. <a href="#/trip/${id}/edit">הוסף שער</a></p>` : ""}
+      ${t.needsReview ? `<p class="warn">${t.needsReview} הוצאות ממתינות לבדיקה שלך (מסומנות בכתום).</p>` : ""}
+    </div>
+    ${locked ? `<div class="card"><p>הדו"ח הוגש. כדי להוסיף או לשנות הוצאות צריך לפתוח אותו מחדש.</p><button class="btn" id="reopen">פתח מחדש</button></div>` : `
+    <div class="add-actions">
+      <label class="btn primary big">📷 צלם קבלה<input type="file" accept="image/*" capture="environment" hidden id="cam"></label>
+      <label class="btn big">📎 הוסף קבצים<input type="file" accept="image/*,application/pdf" multiple hidden id="files"></label>
+      <a class="btn big ghost" href="#/trip/${id}/expense/new">✍ ללא קבלה</a>
+    </div>
+    <div class="dropzone" id="drop">או גרור לכאן קבצי PDF ותמונות</div>`}
+    <div class="exp-list">${rows.map(e => `
+      <a class="card exp ${e.needsReview ? "review" : ""}" href="#/trip/${id}/expense/${e.id}">
+        <div class="row"><b dir="auto">${esc(e.description || e.merchant || "ללא תיאור")}</b><b class="amt">${fmtMoney(e.amount)} ${esc(e.currency)}</b></div>
+        <div class="row small muted"><span>${fmtDate(e.date)} · ${catById(e.category).he}${e.merchant && e.description ? ` · <span dir="auto">${esc(e.merchant)}</span>` : ""}</span>
+        <span>${e.payment === "personal" ? `להחזר ₪ ${fmtMoney(reimbursableNIS(trip, e))}` : "כרטיס חברה"}</span></div>
+        <div class="row small muted"><span>${e.file ? `קבלה #${String(e.seq).padStart(2, "0")}` : "<span class='warn'>ללא קבלה</span>"}</span>${e.needsReview ? `<span class="tag warnbg">לבדיקה</span>` : ""}</div>
+      </a>`).join("")}</div>
+    <div class="actions sticky">
+      <a class="btn" href="#/trip/${id}/report">📄 דו"ח והדפסה</a>
+      ${locked ? "" : `<button class="btn primary" id="submit">הגש להנהלת חשבונות</button>`}
+      ${state.store.folderUrl(trip) ? `<a class="btn ghost" target="_blank" rel="noopener" href="${esc(state.store.folderUrl(trip))}">פתח תיקייה</a>` : ""}
+    </div>`;
+
+  if (locked) {
+    $("#reopen").onclick = async () => { trip.status = "open"; await enqueue(() => saveTrip(trip)); route(); };
+  } else {
+    const onFiles = files => { if (files.length) addFiles(trip, [...files]).catch(fail); };
+    $("#cam").onchange = e => onFiles(e.target.files);
+    $("#files").onchange = e => onFiles(e.target.files);
+    const dz = $("#drop");
+    document.body.ondragover = document.body.ondragenter = e => { e.preventDefault(); dz.classList.add("on"); };
+    document.body.ondragleave = e => { if (!e.relatedTarget) dz.classList.remove("on"); };
+    document.body.ondrop = e => { e.preventDefault(); dz.classList.remove("on"); onFiles(e.dataTransfer.files); };
+    $("#submit").onclick = () => submitTrip(trip).catch(fail);
+  }
+}
+
+/* ---------------- adding receipts ---------------- */
+async function addFiles(trip, files) {
+  const created = [];
+  for (const [i, file] of files.entries()) {
+    const label = files.length > 1 ? `קבלה ${i + 1} מתוך ${files.length}: ` : "";
+    busy(label + "קורא את הקבלה…");
+    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    const e = newExpense(trip);
+    e.seq = trip.nextSeq++;
+    e.needsReview = true;
+    let blob = file;
+    try {
+      if (!isPdf) blob = await compressImage(file);
+      const r = await readReceipt(file, m => {
+        if (m.status === "recognizing text") busy(`${label}מזהה טקסט ${Math.round((m.progress || 0) * 100)}%`);
+        else if (m.status) busy(label + ({ "loading language traineddata": "טוען מילון שפות (פעם ראשונה בלבד)…", "initializing api": "מאתחל זיהוי טקסט…" }[m.status] || m.status));
+      });
+      e.date = r.date || ""; e.amount = r.amount; e.merchant = r.merchant; e.category = r.category; e.description = r.description;
+      if (r.currency) e.currency = r.currency;
+      e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
+    } catch (err) { console.warn(err); toast("לא הצלחתי לקרוא את הקבלה, מלא ידנית", "err"); }
+    busy(label + "שומר את הקובץ…");
+    const ext = isPdf ? "pdf" : "jpg";
+    const name = receiptFileName(e, ext);
+    e.file = { name, mime: isPdf ? "application/pdf" : "image/jpeg", ref: await state.store.putFile(trip, name, blob), original: file.name };
+    trip.expenses.push(e);
+    await enqueue(() => saveTrip(trip));
+    created.push(e);
+  }
+  busy(false);
+  if (created.length === 1) go(`#/trip/${trip.id}/expense/${created[0].id}`);
+  else { toast(`נוספו ${created.length} קבלות. עבור עליהן ואשר.`); route(); }
+}
+
+/* ---------------- expense review / edit ---------------- */
+async function renderExpense(tripId, eid) {
+  const trip = await getTrip(tripId);
+  const isNew = eid === "new";
+  const orig = isNew ? null : trip.expenses.find(x => x.id === eid);
+  if (!isNew && !orig) throw new Error("ההוצאה לא נמצאה");
+  const e = isNew ? newExpense(trip) : structuredClone(orig);
+  const currencies = [...new Set([e.currency, ...Object.keys(trip.rates), ...COMMON_CURRENCIES])].filter(Boolean);
+  const pending = sortedExpenses(trip).filter(x => x.needsReview && x.id !== e.id);
+  const locked = trip.status === "submitted";
+
+  view.innerHTML = `
+    <div class="bar"><a class="back" href="#/trip/${tripId}">→ ${esc(trip.name)}</a><h2>${isNew ? "הוצאה ללא קבלה" : e.needsReview ? "בדיקת קבלה" : "עריכת הוצאה"}</h2></div>
+    <div class="exp-edit">
+      <div class="card preview" id="pv">${e.file ? `<div class="muted">טוען תצוגה…</div>` : `<p class="muted">אין קבלה מצורפת.</p>`}
+        ${locked ? "" : `<label class="btn small">${e.file ? "החלף קובץ" : "צרף קבלה"}<input type="file" accept="image/*,application/pdf" hidden id="att"></label>`}
+      </div>
+      <form class="card form" id="ef">
+        ${e.ocr ? `<p class="muted small">${e.ocr.source === "pdf-text" ? "הנתונים נקראו מטקסט ה-PDF." : `הנתונים זוהו בסריקה (ודאות ${e.ocr.confidence ?? "?"}%).`} בדוק ותקן לפני שמירה.</p>` : ""}
+        <div class="grid2">
+          <label>סכום<input name="amount" type="number" step="0.01" min="0" inputmode="decimal" required value="${e.amount ?? ""}"></label>
+          <label>מטבע<select name="currency">${currencies.map(c => `<option ${c === e.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
+        </div>
+        <label>תאריך<input name="date" type="date" required value="${e.date}"></label>
+        <fieldset><legend>קטגוריה</legend><div class="seg">${CATEGORIES.map(c => `
+          <label><input type="radio" name="category" value="${c.id}" ${c.id === e.category ? "checked" : ""}><span>${c.he}</span></label>`).join("")}</div></fieldset>
+        <fieldset><legend>אמצעי תשלום</legend><div class="seg two">${PAYMENTS.map(p => `
+          <label><input type="radio" name="payment" value="${p.id}" ${p.id === e.payment ? "checked" : ""}><span>${p.he}</span></label>`).join("")}</div></fieldset>
+        <label>תיאור ההוצאה<input name="description" value="${esc(e.description)}" placeholder="לדוגמה: ארוחת צהריים עם לקוח" dir="auto"></label>
+        <label>בית העסק<input name="merchant" value="${esc(e.merchant)}" dir="auto"></label>
+        <p class="calc muted" id="calc"></p>
+        ${e.ocr?.text ? `<details><summary>הטקסט שזוהה</summary><pre dir="auto">${esc(e.ocr.text)}</pre></details>` : ""}
+        ${locked ? `<p class="warn">הדו"ח הוגש. פתח אותו מחדש כדי לערוך.</p>` : `
+        <div class="actions">
+          <button class="btn primary big" type="submit">${e.needsReview ? "אשר ושמור" : "שמור"}</button>
+          ${pending.length && !isNew ? `<button class="btn" type="submit" data-next="1">שמור ועבור לבאה (${pending.length})</button>` : ""}
+          ${isNew ? "" : `<button class="btn danger" type="button" id="del">מחק</button>`}
+        </div>`}
+      </form>
+    </div>`;
+
+  const form = $("#ef");
+  let newFile = null;
+  const calc = () => {
+    const amt = parseFloat(form.amount.value), cur = form.currency.value, pay = form.payment.value;
+    const r = rateOf(trip, cur);
+    $("#calc").innerHTML = isNaN(amt) ? "" : r == null ? `<span class="warn">אין שער ל-${cur} בנסיעה הזו. <a href="#/trip/${tripId}/edit">הוסף שער</a></span>`
+      : `= ₪ ${fmtMoney(amt * r)} ${pay === "personal" ? "· יוחזר לך" : "· שולם בכרטיס החברה, לא להחזר"}`;
+  };
+  form.oninput = calc; calc();
+  if (e.file) showPreview($("#pv"), trip, e.file).catch(() => { $("#pv .muted").textContent = "לא ניתן להציג את הקובץ"; });
+
+  const att = $("#att");
+  if (att) att.onchange = async ev => {
+    const f = ev.target.files[0]; if (!f) return;
+    busy("קורא את הקבלה…");
+    try {
+      const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+      const r = await readReceipt(f, m => m.status === "recognizing text" && busy(`מזהה טקסט ${Math.round(m.progress * 100)}%`));
+      newFile = { blob: isPdf ? f : await compressImage(f), isPdf, original: f.name };
+      if (!form.amount.value && r.amount) form.amount.value = r.amount;
+      if (!form.date.value && r.date) form.date.value = r.date;
+      if (!form.merchant.value && r.merchant) form.merchant.value = r.merchant;
+      e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
+      $("#pv").firstChild.replaceWith(Object.assign(document.createElement("div"), { className: "muted", textContent: f.name }));
+      const url = URL.createObjectURL(newFile.blob);
+      $("#pv").insertAdjacentHTML("afterbegin", isPdf ? `<iframe src="${url}" title="קבלה"></iframe>` : `<img src="${url}" alt="קבלה">`);
+      calc();
+    } catch (err) { fail(err); }
+    busy(false);
+  };
+
+  const del = $("#del");
+  if (del) del.onclick = async () => {
+    if (!confirm("למחוק את ההוצאה" + (e.file ? " ואת קובץ הקבלה" : "") + "?")) return;
+    busy("מוחק…");
+    try {
+      if (e.file) await state.store.deleteFile(trip, e.file.ref);
+      trip.expenses = trip.expenses.filter(x => x.id !== e.id);
+      await enqueue(() => saveTrip(trip));
+      busy(false); go(`#/trip/${tripId}`);
+    } catch (err) { fail(err); }
+  };
+
+  form.onsubmit = async ev => {
+    ev.preventDefault();
+    const next = ev.submitter?.dataset.next;
+    const f = Object.fromEntries(new FormData(form));
+    Object.assign(e, { amount: parseFloat(f.amount), currency: f.currency, date: f.date, category: f.category, payment: f.payment,
+      description: f.description.trim(), merchant: f.merchant.trim(), needsReview: false });
+    if (e.seq == null) e.seq = trip.nextSeq++;
+    if (!(e.currency in trip.rates) && e.currency !== "NIS") trip.rates[e.currency] = null;
+    busy("שומר…");
+    try {
+      if (newFile) {
+        if (e.file) await state.store.deleteFile(trip, e.file.ref).catch(() => {});
+        const name = receiptFileName(e, newFile.isPdf ? "pdf" : "jpg");
+        e.file = { name, mime: newFile.isPdf ? "application/pdf" : "image/jpeg", ref: await state.store.putFile(trip, name, newFile.blob), original: newFile.original };
+      } else if (e.file) {
+        const name = receiptFileName(e, e.file.name.split(".").pop());
+        if (name !== e.file.name) { e.file.ref = await state.store.renameFile(trip, e.file.ref, name); e.file.name = name; }
+      }
+      const i = trip.expenses.findIndex(x => x.id === e.id);
+      if (i >= 0) trip.expenses[i] = e; else trip.expenses.push(e);
+      await enqueue(() => saveTrip(trip));
+      busy(false);
+      if (next && pending[0]) go(`#/trip/${tripId}/expense/${pending[0].id}`);
+      else go(`#/trip/${tripId}`);
+    } catch (err) { fail(err); }
+  };
+}
+
+async function showPreview(el, trip, file) {
+  const blob = await state.store.getFile(trip, file.ref);
+  const url = URL.createObjectURL(blob);
+  const isPdf = blob.type === "application/pdf" || /\.pdf$/i.test(file.name);
+  el.querySelector(".muted")?.remove();
+  el.insertAdjacentHTML("afterbegin", (isPdf ? `<iframe src="${url}" title="קבלה"></iframe>` : `<img src="${url}" alt="קבלה">`) +
+    `<a class="small" dir="ltr" href="${url}" download="${esc(file.name)}" target="_blank">${esc(file.name)}</a>`);
+}
+
+/* ---------------- report ---------------- */
+async function renderReport(id) {
+  const trip = await getTrip(id);
+  view.innerHTML = `
+    <div class="bar noprint"><a class="back" href="#/trip/${id}">→ ${esc(trip.name)}</a><h2>דו"ח</h2></div>
+    <div class="card noprint actions wrap">
+      <button class="btn primary" id="print">🖨 הדפס / שמור כ-PDF</button>
+      <label class="chk"><input type="checkbox" id="withR" checked> כולל צילומי הקבלות</label>
+      <button class="btn" id="xlsx">⬇ הורד Excel</button>
+    </div>
+    <p class="muted small noprint">בחלון ההדפסה בחר "שמור כ-PDF" כדי לקבל קובץ, או מדפסת כדי לקבל עותק מודפס. הדו"ח באנגלית ובמבנה של טופס האקסל הקיים.</p>
+    <div class="report" id="rep">${reportHtml(trip)}</div>`;
+  $("#print").onclick = async () => {
+    const rep = $("#rep");
+    $$(".rep-receipt", rep).forEach(n => n.remove());
+    if ($("#withR").checked) {
+      busy("מכין את הקבלות להדפסה…");
+      try { await appendReceipts(rep, trip, state.store, (i, n) => busy(`מכין קבלה ${i} מתוך ${n}…`)); } catch (e) { fail(e); }
+      busy(false);
+    }
+    const old = document.title;
+    document.title = `Travel Expenses - ${trip.name}`;
+    window.print();
+    document.title = old;
+  };
+  $("#xlsx").onclick = async () => {
+    try { download(await buildXlsx(trip), `Travel Expenses ${trip.name}.xlsx`); } catch (e) { fail(e); }
+  };
+}
+
+function download(blob, name) {
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(blob), download: name.replace(/[\\/:*?"<>|]/g, " ") });
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+/* ---------------- submit ---------------- */
+async function submitTrip(trip) {
+  const t = totals(trip);
+  const problems = [];
+  if (!trip.expenses.length) problems.push("אין הוצאות בנסיעה.");
+  if (t.needsReview) problems.push(`${t.needsReview} הוצאות עדיין לא נבדקו.`);
+  if (t.missingRates.length) problems.push(`חסר שער המרה ל: ${t.missingRates.join(", ")}.`);
+  const noFile = trip.expenses.filter(e => !e.file).length;
+  if (problems.length) return toast(problems.join(" "), "err");
+  const who = cfg.accountingEmails?.length && state.store.kind === "graph" ? `\nהתיקייה תשותף לקריאה עם: ${cfg.accountingEmails.join(", ")}` : "";
+  if (!confirm(`להגיש את הדו"ח? סכום להחזר: ₪ ${fmtMoney(t.dueNIS)}${noFile ? `\nשים לב: ${noFile} הוצאות ללא קבלה.` : ""}${who}`)) return;
+  busy("מגיש…");
+  trip.status = "submitted";
+  trip.submittedAt = new Date().toISOString();
+  await enqueue(() => saveTrip(trip));
+  busy("שומר עותק Excel בתיקייה…");
+  await state.store.putFile(trip, `Travel Expenses ${trip.name.replace(/[\\/:*?"<>|]/g, " ")} ${trip.submittedAt.slice(0, 10)}.xlsx`, await buildXlsx(trip));
+  if (who) { busy("משתף עם הנהלת חשבונות…"); await state.store.share(trip, cfg.accountingEmails); }
+  busy(false);
+  toast("הדו\"ח הוגש");
+  route();
+}
+
+/* ---------------- settings / about ---------------- */
+function renderSettings() {
+  const local = state.store.kind === "local";
+  view.innerHTML = `
+    <div class="bar"><a class="back" href="#/">→ חזרה</a><h2>הגדרות</h2></div>
+    <div class="card">
+      <p><b>מצב עבודה:</b> ${local ? "הדגמה מקומית. הנתונים נשמרים רק בדפדפן הזה, ולא מגיעים להנהלת חשבונות." : `מחובר כ-${esc(state.user?.name)} (${esc(state.user?.email)})`}</p>
+      <p><b>אחסון:</b> ${local ? "IndexedDB בדפדפן" : cfg.storage === "sharepoint" ? `ספריית SharePoint, תיקייה "${esc(cfg.rootFolder)}"` : `OneDrive, תיקייה "${esc(cfg.rootFolder)}"`}</p>
+      <p><b>זיהוי קבלות:</b> מתבצע במכשיר עצמו. שום קבלה לא נשלחת לשירות חיצוני.</p>
+      ${local ? `<p class="muted small">לחיבור ל-Microsoft 365 יש למלא clientId ו-tenantId בקובץ js/config.js (ראה README).</p>` : `<button class="btn" id="logout">התנתק</button>`}
+    </div>`;
+  if (!local) $("#logout").onclick = () => state.store.logout();
+}
+
+/* ---------------- boot ---------------- */
+async function boot() {
+  window.addEventListener("hashchange", route);
+  const graph = !!cfg.clientId;
+  state.store = graph ? new GraphStore(cfg) : new LocalStore();
+  try {
+    const r = await state.store.init();
+    state.user = r.user; state.needsLogin = !!r.needsLogin;
+  } catch (e) { fail(e); }
+  $("#mode").textContent = graph ? (state.user ? state.user.name : "") : "מצב הדגמה";
+  $("#mode").classList.toggle("demo", !graph);
+  if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});
+  route();
+}
+boot();
