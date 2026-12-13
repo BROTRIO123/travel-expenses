@@ -6,6 +6,7 @@ import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchBoiRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
+const APP_VERSION = "2026-12-13.4";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -389,14 +390,17 @@ async function renderReport(id) {
     </div>
     <p class="muted small noprint">בחלון ההדפסה בחר "שמור כ-PDF" כדי לקבל קובץ, או מדפסת כדי לקבל עותק מודפס. הדו"ח באנגלית ובמבנה של טופס האקסל הקיים.</p>
     <div class="report" id="rep">${reportHtml(trip)}</div>`;
-  $("#print").onclick = async () => {
-    const rep = $("#rep");
+  const rep = $("#rep");
+  const loadReceipts = async () => {
     $$(".rep-receipt", rep).forEach(n => n.remove());
-    if ($("#withR").checked) {
-      busy("מכין את הקבלות להדפסה…");
-      try { await appendReceipts(rep, trip, state.store, (i, n) => busy(`מכין קבלה ${i} מתוך ${n}…`)); } catch (e) { fail(e); }
-      busy(false);
-    }
+    if (!$("#withR").checked) return;
+    busy("טוען את צילומי הקבלות…");
+    try { await appendReceipts(rep, trip, state.store, (i, n) => busy(`טוען קבלה ${i} מתוך ${n}…`)); } catch (e) { fail(e); }
+    busy(false);
+  };
+  $("#withR").onchange = loadReceipts;
+  await loadReceipts();
+  $("#print").onclick = () => {
     const old = document.title;
     document.title = `Travel Expenses - ${trip.name}`;
     window.print();
@@ -444,6 +448,7 @@ function renderSettings() {
       <p><b>מצב עבודה:</b> ${local ? "הדגמה מקומית. הנתונים נשמרים רק בדפדפן הזה, ולא מגיעים להנהלת חשבונות." : `מחובר כ-${esc(state.user?.name)} (${esc(state.user?.email)})`}</p>
       <p><b>אחסון:</b> ${local ? "IndexedDB בדפדפן" : cfg.storage === "sharepoint" ? `ספריית SharePoint, תיקייה "${esc(cfg.rootFolder)}"` : `OneDrive, תיקייה "${esc(cfg.rootFolder)}"`}</p>
       <p><b>זיהוי קבלות:</b> ${azureStatus()}</p>
+      <p class="muted small">גרסה: ${APP_VERSION}</p>
       <p class="muted small">חשבוניות PDF עם טקסט (למשל מהמייל) נקראות תמיד במכשיר, בלי שימוש במכסת Azure.</p>
       ${local ? `<p class="muted small">לחיבור ל-Microsoft 365 יש למלא clientId ו-tenantId בקובץ js/config.js (ראה README).</p>` : `<button class="btn" id="logout">התנתק</button>`}
     </div>

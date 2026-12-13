@@ -66,37 +66,51 @@ export function reportHtml(trip) {
 }
 
 // Appends one printed page per receipt (images, and PDF pages rendered to images).
+// Appends one printed page per receipt. Every receipt (photo or PDF page) is drawn to a canvas and embedded
+// as a data: URL, so the print engine (including Safari on iPhone) never has to fetch anything while printing.
 export async function appendReceipts(container, trip, store, onProgress) {
   const list = sortedExpenses(trip).filter(e => e.file);
   let i = 0;
   for (const e of list) {
     onProgress?.(++i, list.length);
-    let blob;
-    try { blob = await store.getFile(trip, e.file.ref); } catch (err) { console.warn(err); blob = null; }
     const cap = `#${String(e.seq).padStart(2, "0")} · ${fmtDate(e.date)} · <bdi>${esc(e.merchant || e.description)}</bdi> · ${fmtMoney(e.amount)} ${esc(e.currency)} · ${catById(e.category).en} · ${payById(e.payment).en}`;
-    const imgs = [];
-    if (!blob) imgs.push(null);
-    else if (blob.type === "application/pdf" || /\.pdf$/i.test(e.file.name)) {
-      const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
-      const n = Math.min(pdf.numPages, 4);
-      for (let p = 1; p <= n; p++) imgs.push((await renderPdfPage(pdf, p, 1.6)).toDataURL("image/jpeg", 0.85));
-      if (pdf.numPages > n) imgs.push(`more:${pdf.numPages - n}`);
-    } else {
-      imgs.push(URL.createObjectURL(blob));
+    const pages = [];           // { src } | { error } | { more }
+    let blob = null;
+    try { blob = await store.getFile(trip, e.file.ref); }
+    catch (err) { pages.push({ error: `Download failed: ${err.message}` }); }
+    if (blob) {
+      try {
+        const head = new Uint8Array(await blob.slice(0, 5).arrayBuffer());
+        const isPdf = head[0] === 0x25 && head[1] === 0x50 && head[2] === 0x44 && head[3] === 0x46;   // "%PDF"
+        if (isPdf) {
+          const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+          const n = Math.min(pdf.numPages, 4);
+          for (let p = 1; p <= n; p++) pages.push({ src: (await renderPdfPage(pdf, p, 1.6)).toDataURL("image/jpeg", 0.85) });
+          if (pdf.numPages > n) pages.push({ more: pdf.numPages - n });
+        } else {
+          const img = await loadImage(blob);
+          const c = document.createElement("canvas");
+          const k = Math.min(1, 1800 / Math.max(img.width, img.height));
+          c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+          pages.push({ src: c.toDataURL("image/jpeg", 0.85) });
+        }
+      } catch (err) {
+        const head = await blob.slice(0, 40).text().catch(() => "");
+        pages.push({ error: `File could not be read (type "${blob.type}", ${blob.size} bytes, starts with "${head.replace(/[^\x20-\x7e]/g, ".").slice(0, 30)}")` });
+      }
     }
-    for (const [k, src] of imgs.entries()) {
+    for (const [k, pg] of pages.entries()) {
       const sec = document.createElement("section");
       sec.className = "rep-receipt";
-      sec.innerHTML = `<div class="cap" dir="ltr">${cap}${imgs.length > 1 ? ` · page ${k + 1}` : ""}</div>` +
-        (src == null ? `<p class="warn">File could not be loaded: ${esc(e.file.name)}</p>`
-          : src.startsWith("more:") ? `<p class="muted">+${src.slice(5)} more pages in ${esc(e.file.name)}</p>`
-          : `<img src="${src}" alt="">`);
+      sec.innerHTML = `<div class="cap" dir="ltr">${cap}${pages.length > 1 && pg.src ? ` · page ${k + 1}` : ""}</div>` +
+        (pg.error ? `<p class="warn">${esc(pg.error)}<br>${esc(e.file.name)}</p>`
+          : pg.more ? `<p class="muted">+${pg.more} more pages in ${esc(e.file.name)}</p>`
+          : `<img src="${pg.src}" alt="">`);
       container.appendChild(sec);
     }
   }
-  // wait for images so print captures them
-  await Promise.all([...container.querySelectorAll(".rep-receipt img")].map(im => (im.complete ? Promise.resolve() : new Promise(r => { im.onload = im.onerror = r; }))
-    .then(() => { if (!im.naturalWidth) im.replaceWith(Object.assign(document.createElement("p"), { className: "warn", textContent: "The receipt image could not be displayed. Open the file in the trip folder." })); })));
+  await Promise.all([...container.querySelectorAll(".rep-receipt img")].map(im => im.decode().catch(() => {})));
 }
 
 export async function buildXlsx(trip) {
