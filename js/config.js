@@ -2,8 +2,8 @@
 // Until clientId is filled in, the app runs in "local demo" mode: everything stays in this browser only.
 window.APP_CONFIG = {
   // Entra ID (Azure AD) app registration: Application (client) ID and Directory (tenant) ID
-  clientId: "",
-  tenantId: "",
+  clientId: "91705a7f-5310-4780-b719-9bac9ae8819d",
+  tenantId: "6dace53b-a68f-4c10-b648-6a394bc5fd57",
 
   // Where trips are stored.
   //  "onedrive"   : the signed-in user's own OneDrive, under rootFolder (same as today's practice)
