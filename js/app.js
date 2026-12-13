@@ -447,7 +447,7 @@ function renderSettings() {
     ${local ? `<form class="card form" id="az">
       <h3>בדיקת Azure במצב הדגמה</h3>
       <p class="muted small">לבדיקה בלבד, על המכשיר הזה. המפתח נשמר בדפדפן הזה בלבד. במצב Microsoft 365 לא משתמשים במפתח: ההתחברות היא עם חשבון העובד.</p>
-      <label>Endpoint<input name="ep" dir="ltr" placeholder="https://<name>.cognitiveservices.azure.com" value="${esc(localStorage.getItem("te.azEndpoint") || "")}"></label>
+      <label>Endpoint<input name="ep" dir="ltr" placeholder="https://<name>.cognitiveservices.azure.com" value="${esc(localStorage.getItem("te.azEndpoint") || cfg.azureOcrEndpoint || "")}"></label>
       <label>Key<input name="key" dir="ltr" type="password" autocomplete="off" value="${esc(localStorage.getItem("te.azKey") || "")}"></label>
       <div class="actions"><button class="btn primary">שמור</button><button class="btn" type="button" id="azclear">נקה</button></div>
     </form>` : ""}`;

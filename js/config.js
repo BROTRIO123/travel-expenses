@@ -15,7 +15,7 @@ window.APP_CONFIG = {
   // Azure AI Document Intelligence (free tier F0) for reading photographed receipts.
   // Endpoint of the resource, e.g. "https://<name>.cognitiveservices.azure.com". Empty = on-device OCR only.
   // Sign-in is with the user's Microsoft 365 account (no key in the app); see README.
-  azureOcrEndpoint: "",
+  azureOcrEndpoint: "https://ama-receipts.cognitiveservices.azure.com",
 
   // Accounting: these addresses (a group or people) get read access to a trip folder when it is submitted.
   accountingEmails: [],
