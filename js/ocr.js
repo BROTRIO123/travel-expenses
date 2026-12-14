@@ -100,7 +100,10 @@ export async function readReceipt(file, onProgress, opts = {}) {
     pdf = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
     const text = await pdfText(pdf);
     // E-mailed invoices carry a text layer: read it locally, no OCR and no cloud quota used
-    if (text.replace(/\s/g, "").length >= 25) return { text, source: "pdf-text", confidence: null, ...parseReceipt(text) };
+    if (text.replace(/\s/g, "").length >= 25) {
+      const parsed = parseReceipt(text);
+      if (parsed.amount != null || !azure) return { text, source: "pdf-text", confidence: null, ...parsed };
+    }
   }
   if (azure) {
     try {
@@ -202,6 +205,20 @@ const TOTAL_KW = [
 ];
 const NOT_TOTAL = /sub\s*-?total|zwischensumme|netto|mwst|ust\b|vat\b|\btax\b|steuer|מע["״']?מ|לפני|rabatt|discount|trinkgeld|tip\b|change|rückgeld|wechselgeld|עודף/i;
 
+// On a line that says "total", also accept amounts with one decimal or none ("796.8", "245"), but not
+// percentages, dates, times or long reference numbers.
+const LOOSE = /(?<![\d.,\/:%-])(\d{1,3}(?:[,' ]\d{3})+(?:[.,]\d{1,2})?|\d{1,7}(?:[.,]\d{1,2})?)(?![\d.,\/:%])/g;
+function looseAmountsIn(line) {
+  const out = []; let m;
+  LOOSE.lastIndex = 0;
+  while ((m = LOOSE.exec(line))) {
+    let t = m[1];
+    if (/^\d{1,3}([,' ]\d{3})+$/.test(t)) t = t.replace(/[,' ]/g, "");       // 1,234 without decimals
+    out.push(/[.,]\d{1,2}$/.test(t) ? toNum(t) : parseFloat(t));
+  }
+  return out.filter(n => n > 0 && n < 1e6);
+}
+
 export function findTotal(text) {
   const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   for (const kw of TOTAL_KW) {
@@ -209,7 +226,9 @@ export function findTotal(text) {
       const l = lines[i];
       if (!kw.test(l) || NOT_TOTAL.test(l)) continue;
       let a = amountsIn(l);
+      if (!a.length) a = looseAmountsIn(l.replace(/^.*?(total|summe|סה["״']?כ|סכום|לתשלום|betrag)/i, ""));
       if (!a.length && lines[i + 1]) a = amountsIn(lines[i + 1]);
+      if (!a.length && lines[i + 1] && lines[i + 1].length < 25) a = looseAmountsIn(lines[i + 1]);
       if (a.length) return a[a.length - 1];
     }
   }

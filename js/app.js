@@ -7,7 +7,7 @@ import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
-const APP_VERSION = "2026-12-14.5";
+const APP_VERSION = "2026-12-14.6";
 const scannerOn = () => localStorage.getItem("te.scan") !== "off";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
