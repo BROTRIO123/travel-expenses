@@ -1,4 +1,4 @@
-import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, findDuplicates, fileFingerprint, totals, period, sortedExpenses, rateOf, reimbursableNIS,
+import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, findDuplicates, fileFingerprint, snapshot, stampChanges, totals, period, sortedExpenses, rateOf, reimbursableNIS,
   fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
 import { LocalStore, GraphStore } from "./store.js";
 import { readReceipt, compressImage, setAzure, pdfjs, renderPdfPage } from "./ocr.js";
@@ -7,14 +7,14 @@ import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchBoiRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
-const APP_VERSION = "2026-12-14.2";
+const APP_VERSION = "2026-12-14.3";
 const scannerOn = () => localStorage.getItem("te.scan") !== "off";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const view = $("#view");
 
-const state = { store: null, user: null, trips: new Map(), loaded: false };
+const state = { store: null, user: null, trips: new Map(), base: new WeakMap(), loaded: false };
 let queue = Promise.resolve();                 // serialises writes
 const enqueue = fn => (queue = queue.then(fn, fn));
 
@@ -37,6 +37,7 @@ async function loadTrips(force) {
   if (state.loaded && !force) return;
   const list = await state.store.listTrips();
   state.trips = new Map(list.map(t => [t.id, t]));
+  for (const t of list) state.base.set(t, snapshot(t));   // keyed by object: a screen still holding an older copy keeps its own snapshot
   state.loaded = true;
 }
 const allTrips = () => [...state.trips.values()];
@@ -47,8 +48,10 @@ async function getTrip(id) {
   return t;
 }
 async function saveTrip(trip) {
-  await state.store.saveTrip(trip);
+  stampChanges(trip, state.base.get(trip));      // what this device changed since it last read the trip
+  await state.store.saveTrip(trip);                  // OneDrive: merged with changes made on other devices
   state.trips.set(trip.id, trip);
+  state.base.set(trip, snapshot(trip));
 }
 
 /* ---------------- router ---------------- */
@@ -211,6 +214,17 @@ async function renderTrip(id) {
       ${state.store.folderUrl(trip) ? `<a class="btn ghost" target="_blank" rel="noopener" href="${esc(state.store.folderUrl(trip))}">פתח תיקייה</a>` : ""}
     </div>`;
 
+  if (!locked) findOrphans(trip).then(orph => {
+    if (!orph.length || location.hash !== `#/trip/${id}`) return;
+    const box = document.createElement("div");
+    box.className = "card dupwarn";
+    box.innerHTML = `<b>נמצאו בתיקייה ${orph.length} קבצים שלא מופיעים בדו"ח</b>
+      <p class="small">${orph.map(f => `<bdi>${esc(f.name)}</bdi>`).join("<br>")}</p>
+      <button class="btn small primary" id="adopt">הוסף אותם לדו"ח</button>`;
+    $(".summary").after(box);
+    $("#adopt").onclick = () => adoptFiles(trip, orph).catch(fail);
+  }).catch(err => console.warn("orphan check", err));
+
   if (locked) {
     $("#reopen").onclick = async () => { trip.status = "open"; await enqueue(() => saveTrip(trip)); route(); };
   } else {
@@ -226,6 +240,47 @@ async function renderTrip(id) {
 }
 
 /* ---------------- adding receipts ---------------- */
+async function ocrInto(e, ocrFile, label, compressed) {
+  const r = await readReceipt(ocrFile, m => {
+    if (m.status === "azure") busy(label + "מזהה את הקבלה ב-Azure…");
+    else if (m.status === "recognizing text") busy(`${label}מזהה טקסט ${Math.round((m.progress || 0) * 100)}%`);
+    else if (m.status) busy(label + ({ "loading language traineddata": "טוען מילון שפות (פעם ראשונה בלבד)…", "initializing api": "מאתחל זיהוי טקסט…" }[m.status] || m.status));
+  }, { compressed, onAzureError: azureFallbackNotice });
+  e.date = r.date || ""; e.amount = r.amount; e.merchant = r.merchant; e.category = r.category; e.description = r.description;
+  if (r.currency) e.currency = r.currency;
+  e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
+}
+
+// Receipt files that are in the trip folder but not in the report (for example after two devices
+// overwrote each other's changes in an older version). They are added back as expenses to review.
+const SKIP_FILE = n => n === "trip.json" || /\.xlsx$/i.test(n);
+async function findOrphans(trip) {
+  if (!state.store.listFiles) return [];
+  const refs = new Set(trip.expenses.map(e => e.file?.ref).filter(Boolean));
+  return (await state.store.listFiles(trip)).filter(f => !SKIP_FILE(f.name) && !refs.has(f.id));
+}
+async function adoptFiles(trip, files) {
+  for (const [i, f] of files.entries()) {
+    const label = files.length > 1 ? `קובץ ${i + 1} מתוך ${files.length}: ` : "";
+    busy(label + "מוריד…");
+    const blob = await state.store.getFile(trip, f.id);
+    const isPdf = blob.type === "application/pdf" || /\.pdf$/i.test(f.name);
+    const e = newExpense(trip);
+    e.seq = trip.nextSeq++;
+    e.needsReview = true;
+    try { await ocrInto(e, new File([blob], f.name, { type: blob.type }), label, null); }
+    catch (err) { console.warn(err); }
+    if (!e.description) e.description = f.name.replace(/\.[^.]+$/, "");
+    const ext = isPdf ? "pdf" : (f.name.split(".").pop() || "jpg").toLowerCase();
+    const name = receiptFileName(e, ext);
+    e.file = { name, mime: isPdf ? "application/pdf" : blob.type, ref: await state.store.renameFile(trip, f.id, name), original: f.name, sha: await fileFingerprint(blob) };
+    trip.expenses.push(e);
+    await enqueue(() => saveTrip(trip));
+  }
+  busy(false);
+  toast(`${files.length} קבצים נוספו לדו"ח. עבור עליהם ואשר.`);
+  route();
+}
 async function addFiles(trip, files) {
   const created = [];
   for (const [i, file] of files.entries()) {
@@ -247,14 +302,7 @@ async function addFiles(trip, files) {
     try {
       if (scan) { blob = scan.pdf; ocrFile = new File([scan.jpeg], "scan.jpg", { type: "image/jpeg" }); }
       else if (!isPdf) blob = ocrFile = await compressImage(file);
-      const r = await readReceipt(ocrFile, m => {
-        if (m.status === "azure") busy(label + "מזהה את הקבלה ב-Azure…");
-        else if (m.status === "recognizing text") busy(`${label}מזהה טקסט ${Math.round((m.progress || 0) * 100)}%`);
-        else if (m.status) busy(label + ({ "loading language traineddata": "טוען מילון שפות (פעם ראשונה בלבד)…", "initializing api": "מאתחל זיהוי טקסט…" }[m.status] || m.status));
-      }, { compressed: isPdf ? null : (scan ? ocrFile : blob), onAzureError: azureFallbackNotice });
-      e.date = r.date || ""; e.amount = r.amount; e.merchant = r.merchant; e.category = r.category; e.description = r.description;
-      if (r.currency) e.currency = r.currency;
-      e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
+      await ocrInto(e, ocrFile, label, isPdf ? null : (scan ? ocrFile : blob));
     } catch (err) { console.warn(err); toast("לא הצלחתי לקרוא את הקבלה, מלא ידנית", "err"); }
     busy(label + "שומר את הקובץ…");
     const asPdf = isPdf || !!scan;
@@ -545,6 +593,13 @@ function azureFallbackNotice(e) {
 /* ---------------- boot ---------------- */
 async function boot() {
   window.addEventListener("hashchange", route);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || state.store?.kind !== "graph" || !state.loaded) return;
+    state.loaded = false;
+    // do not throw away a form the user is in the middle of
+    if (/\/(expense|edit|new)\b/.test(location.hash) || document.querySelector(".scanner") || !$("#busy").hidden) return;
+    route();
+  });
   const graph = !!cfg.clientId;
   state.store = graph ? new GraphStore(cfg) : new LocalStore();
   try {

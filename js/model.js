@@ -180,3 +180,62 @@ export async function fileFingerprint(blob) {
     return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, "0")).join("");
   } catch { return null; }    // crypto.subtle needs https; without it the data check still works
 }
+
+/* ---------------- sync between devices ----------------
+   The same trip can be edited from the phone and the computer. Before writing trip.json the app reads the
+   current copy and merges: expenses are matched by id and the most recently changed copy wins; deleted
+   expenses are remembered in trip.deleted so they do not come back; trip details follow the newer edit. */
+const META = ["name", "purpose", "destination", "employee", "department", "startDate", "endDate", "rates", "ratesNote",
+  "perDiem", "status", "submittedAt", "authorizedBy"];
+const bare = e => { const { updatedAt, ...r } = e; return JSON.stringify(r); };
+const metaOf = t => JSON.stringify(META.map(k => t[k]));
+
+// Snapshot of a trip as it was last read or written, used to see what this device changed.
+export function snapshot(trip) {
+  return { meta: metaOf(trip), exp: new Map(trip.expenses.map(e => [e.id, bare(e)])) };
+}
+
+// Mark what changed since the snapshot: changed expenses get updatedAt, removed ones go to trip.deleted.
+export function stampChanges(trip, base, now = new Date().toISOString()) {
+  for (const e of trip.expenses) if (!base || base.exp.get(e.id) !== bare(e)) e.updatedAt = now;
+  if (base) {
+    const ids = new Set(trip.expenses.map(e => e.id));
+    for (const id of base.exp.keys()) if (!ids.has(id)) (trip.deleted ||= []).includes(id) || trip.deleted.push(id);
+    if (base.meta !== metaOf(trip)) trip.metaUpdatedAt = now;
+  } else trip.metaUpdatedAt ||= now;
+}
+
+// Merge this device's copy (local) with the stored copy (remote). Returns the merged trip and the
+// expenses whose receipt number had to change because the other device used the same number.
+export function mergeTrips(local, remote) {
+  const deleted = [...new Set([...(local.deleted || []), ...(remote.deleted || [])])];
+  const gone = new Set(deleted);
+  const byId = new Map();
+  for (const e of remote.expenses || []) if (!gone.has(e.id)) byId.set(e.id, e);
+  const localOnly = [];
+  for (const e of local.expenses || []) {
+    if (gone.has(e.id)) continue;
+    const r = byId.get(e.id);
+    if (!r) { byId.set(e.id, e); localOnly.push(e); }
+    else if ((e.updatedAt || "") >= (r.updatedAt || "")) byId.set(e.id, e);
+  }
+  const metaSrc = (local.metaUpdatedAt || "") >= (remote.metaUpdatedAt || "") ? local : remote;
+  const other = metaSrc === local ? remote : local;
+  const merged = { ...other, ...local, ...Object.fromEntries(META.map(k => [k, metaSrc[k]])) };
+  merged.rates = { ...(other.rates || {}), ...(metaSrc.rates || {}) };
+  merged.metaUpdatedAt = metaSrc.metaUpdatedAt;
+  merged.deleted = deleted;
+  merged.expenses = [...byId.values()];
+  // receipt numbers must stay unique: an expense added here that took a number the other device also used gets a new one
+  const used = new Map();
+  for (const e of merged.expenses) if (e.seq != null && !localOnly.includes(e)) used.set(e.seq, e.id);
+  let next = Math.max(local.nextSeq || 1, remote.nextSeq || 1, ...merged.expenses.map(e => (e.seq || 0) + 1));
+  const renumbered = [];
+  for (const e of localOnly) {
+    if (e.seq == null) continue;
+    if (used.has(e.seq) && used.get(e.seq) !== e.id) { e.seq = next++; renumbered.push(e); }
+    used.set(e.seq, e.id);
+  }
+  merged.nextSeq = next;
+  return { merged, renumbered };
+}

@@ -103,11 +103,12 @@ details pre { white-space: pre-wrap; font-size: 12px; background: #f6f7f9; paddi
 
 /* ---------- scanner ---------- */
 body.noscroll { overflow: hidden; }
-.scanner { position: fixed; inset: 0; z-index: 25; background: #111; color: #fff; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+.scanner { position: fixed; inset: 0; z-index: 25; background: #111; color: #fff; display: flex; flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 .sc-top { padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; }
 .sc-top .small { opacity: .8; }
-.sc-stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 18px; }
-.sc-stage canvas { display: block; max-width: 100%; max-height: 100%; }
+.sc-stage { position: relative; flex: 1; min-height: 0; min-width: 0; display: flex; align-items: center; justify-content: center; padding: 24px; overflow: hidden; }
+.sc-stage canvas { display: block; flex: none; }
 .sc-stage svg { position: absolute; touch-action: none; overflow: visible; }
 .sc-stage img { max-width: 100%; max-height: 100%; object-fit: contain; background: #fff; }
 .sc-poly { fill: rgba(31, 120, 220, .18); stroke: #4aa3ff; stroke-width: 2; }
@@ -116,6 +117,14 @@ body.noscroll { overflow: hidden; }
 .sc-bar, .sc-filters { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; padding: 10px 12px; }
 .sc-bar .btn.ghost, .sc-filters .btn.ghost { color: #fff; border-color: #555; }
 .sc-filters .btn { min-width: 90px; }
+/* phone on its side: buttons in a column on the side so the picture gets the height */
+@media (orientation: landscape) and (max-height: 560px) {
+  .scanner { display: grid; grid-template-columns: 1fr auto auto; grid-template-rows: auto 1fr; }
+  .sc-top { grid-column: 1 / -1; flex-direction: row; gap: 12px; align-items: baseline; padding: 6px 14px; }
+  .sc-stage { grid-row: 2; grid-column: 1; padding: 18px; }
+  .sc-bar, .sc-filters { grid-row: 2; flex-direction: column; flex-wrap: nowrap; justify-content: center; padding: 8px 10px; }
+  .sc-bar .btn, .sc-filters .btn { min-width: 120px; }
+}
 
 /* ---------- report (English, LTR, mirrors the Excel form) ---------- */
 .report { direction: ltr; text-align: left; background: #fff; border: 1px solid var(--line); border-radius: var(--r); padding: 18px; overflow-x: auto; font-family: Arial, "Segoe UI", sans-serif; }
@@ -147,5 +156,20 @@ body.noscroll { overflow: hidden; }
   .report { border: 0; padding: 0; overflow: visible; }
   .rep-table th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .rep-table tr { break-inside: avoid; }
-  .rep-receipt img { max-height: 255mm; max-width: 190mm; }
+  .rep-receipt { break-inside: avoid; }
+  .rep-receipt img { max-height: 230mm; max-width: 100%; }
+}
+/* Safari on iPhone and iPad ignores "A4 landscape" and prints portrait: shrink the table so all 14 columns fit */
+@media print and (orientation: portrait) {
+  .report table { font-size: 7.5pt; }
+  .rep-head { gap: 10px; flex-wrap: nowrap; }
+  .kv th { padding-right: 6px; white-space: normal; }
+  .kv td { min-width: 0; }
+  .kv .sign { min-width: 90px; }
+  .rep-table { table-layout: auto; width: 100%; }
+  .rep-table th { font-size: 6.5pt; padding: 2px; }
+  .rep-table td { padding: 2px; white-space: normal; }
+  .rep-table td.desc { min-width: 0; }
+  .rep-table td.num { white-space: nowrap; }
+  .rep-table tfoot .due td { font-size: 8pt; }
 }

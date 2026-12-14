@@ -85,15 +85,15 @@ export async function appendReceipts(container, trip, store, onProgress) {
         if (isPdf) {
           const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
           const n = Math.min(pdf.numPages, 4);
-          for (let p = 1; p <= n; p++) pages.push({ src: (await renderPdfPage(pdf, p, 1.6)).toDataURL("image/jpeg", 0.85) });
+          for (let p = 1; p <= n; p++) pages.push({ src: (await renderPdfPage(pdf, p, 1.5)).toDataURL("image/jpeg", 0.8) });
           if (pdf.numPages > n) pages.push({ more: pdf.numPages - n });
         } else {
           const img = await loadImage(blob);
           const c = document.createElement("canvas");
-          const k = Math.min(1, 1800 / Math.max(img.width, img.height));
+          const k = Math.min(1, 1500 / Math.max(img.width, img.height));
           c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
           c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-          pages.push({ src: c.toDataURL("image/jpeg", 0.85) });
+          pages.push({ src: c.toDataURL("image/jpeg", 0.8) });
         }
       } catch (err) {
         const head = await blob.slice(0, 40).text().catch(() => "");

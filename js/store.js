@@ -3,7 +3,7 @@
 //   listTrips(), getTrip(id), saveTrip(trip), deleteTrip(trip)
 //   putFile(trip, name, blob) -> ref, getFile(trip, ref) -> Blob, renameFile(trip, ref, name) -> ref, deleteFile(trip, ref)
 //   share(trip, emails), folderUrl(trip)
-import { tripFolderName } from "./model.js";
+import { tripFolderName, mergeTrips, receiptFileName } from "./model.js";
 
 /* ---------------- Local (IndexedDB) : demo mode, nothing leaves the browser ---------------- */
 export class LocalStore {
@@ -47,6 +47,10 @@ export class LocalStore {
     return this.putFile(trip, name, blob);
   }
   deleteFile(trip, ref) { return this._tx("files", "readwrite", s => s.delete(ref)); }
+  async listFiles(trip) {
+    const keys = await this._tx("files", "readonly", s => s.getAllKeys());
+    return keys.filter(k => String(k).startsWith(trip.id + "/")).map(k => ({ id: k, name: String(k).slice(trip.id.length + 1) }));
+  }
   async share() { throw new Error("שיתוף זמין רק במצב מחובר ל-Microsoft 365"); }
   folderUrl() { return null; }
 }
@@ -101,7 +105,9 @@ export class GraphStore {
     const headers = { Authorization: `Bearer ${t}`, ...(opts.headers || {}) };
     if (opts.json !== undefined) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
     for (let attempt = 0; attempt < 4; attempt++) {
-      const r = await fetch(path.startsWith("http") ? path : GRAPH + path, { method: opts.method || "GET", headers, body: opts.body });
+      // no-store: never let the browser answer from its own cache, the other device may have changed the file
+      const r = await fetch(path.startsWith("http") ? path : GRAPH + path, { method: opts.method || "GET", headers, body: opts.body, cache: "no-store" });
+      if (r.status === 412 && opts.allow412) return null;
       if (r.status === 429 || r.status === 503) { await new Promise(s => setTimeout(s, (+r.headers.get("Retry-After") || 2) * 1000)); continue; }
       if (r.status === 404 && opts.allow404) return null;
       if (!r.ok) {
@@ -152,11 +158,51 @@ export class GraphStore {
     return (await this.listTrips()).find(t => t.id === id) || null;
   }
 
+  // Reads the stored trip.json with its version tag, or null if it does not exist yet.
+  async readTrip(fid) {
+    const it = await this.api(`${this.drive}/items/${fid}:/trip.json`, { allow404: true });
+    if (!it) return null;
+    const r = await this.api(`${this.drive}/items/${it.id}/content`, { raw: true });
+    return { data: await r.json(), eTag: it.eTag };
+  }
+
+  // Read, merge, write. If the other device writes in between, If-Match fails (412) and we merge again.
   async saveTrip(trip) {
-    trip.updatedAt = new Date().toISOString();
     const fid = await this.tripFolder(trip);
-    const { storage, ...data } = trip;
-    await this.api(`${this.drive}/items/${fid}:/trip.json:/content`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data, null, 2) });
+    const fileNames = new Map();      // receipts whose number changed: id -> name of the file in OneDrive now
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const remote = await this.readTrip(fid);
+      if (remote) {
+        const { merged, renumbered } = mergeTrips(trip, remote.data);
+        const keepStorage = trip.storage;
+        for (const k of Object.keys(trip)) delete trip[k];
+        Object.assign(trip, merged, { storage: keepStorage });
+        for (const e of renumbered) if (e.file) {
+          if (!fileNames.has(e.id)) fileNames.set(e.id, e.file.name);
+          e.file.name = receiptFileName(e, e.file.name.split(".").pop());
+        }
+      }
+      trip.updatedAt = new Date().toISOString();
+      const { storage, ...data } = trip;
+      const headers = { "Content-Type": "application/json", ...(remote ? { "If-Match": remote.eTag } : {}) };
+      const ok = await this.api(`${this.drive}/items/${fid}:/trip.json:/content`, { method: "PUT", headers, body: JSON.stringify(data, null, 2), allow412: true });
+      if (ok) {
+        // rename the files only once the new numbers are stored (OneDrive keeps the item id on rename)
+        for (const e of trip.expenses) if (e.file && fileNames.has(e.id) && fileNames.get(e.id) !== e.file.name)
+          await this.renameFile(trip, e.file.ref, e.file.name).catch(err => console.warn("rename", err));
+        return;
+      }
+    }
+    throw new Error("השמירה נכשלה: הנסיעה משתנה במקביל ממכשיר אחר. רענן ונסה שוב.");
+  }
+
+  // Files in the trip folder (used to find receipts that are in the folder but not in the report)
+  async listFiles(trip) {
+    if (!trip.storage?.folderId) return [];
+    const out = [];
+    let next = `${this.drive}/items/${trip.storage.folderId}/children?$select=id,name,size,file&$top=200`;
+    while (next) { const p = await this.api(next); out.push(...p.value.filter(x => x.file)); next = p["@odata.nextLink"]; }
+    return out;
   }
 
   async deleteTrip(trip) {

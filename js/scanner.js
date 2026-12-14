@@ -228,12 +228,18 @@ export async function scanDocument(file) {
           <button class="btn primary" data-a="next">המשך</button>
         </div>`;
       const stage = ov.querySelector(".sc-stage"), cv = ov.querySelector("canvas"), svg = ov.querySelector("svg");
+      // Size the picture to the stage's inner box (without padding) and give the canvas an explicit CSS size,
+      // so the picture and the corner handles always use the same scale.
       const fit = () => {
-        const r = stage.getBoundingClientRect();
-        const s = Math.min(r.width / src.width, r.height / src.height);
-        cv.width = Math.round(src.width * s); cv.height = Math.round(src.height * s);
+        const cs = getComputedStyle(stage);
+        const w = stage.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+        const h = stage.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+        const s = Math.max(0.01, Math.min(w / src.width, h / src.height));
+        const cw = Math.round(src.width * s), ch = Math.round(src.height * s), dpr = Math.min(2, window.devicePixelRatio || 1);
+        cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+        cv.style.width = cw + "px"; cv.style.height = ch + "px";
         cv.getContext("2d").drawImage(src, 0, 0, cv.width, cv.height);
-        svg.setAttribute("width", cv.width); svg.setAttribute("height", cv.height);
+        svg.setAttribute("width", cw); svg.setAttribute("height", ch);
         svg.style.left = cv.offsetLeft + "px"; svg.style.top = cv.offsetTop + "px";
         return s;
       };
@@ -254,6 +260,8 @@ export async function scanDocument(file) {
       };
       svg.onpointerup = svg.onpointercancel = () => { drag = -1; };
       window.onresize = () => { s = fit(); draw(); };
+      // iPhone reports the new size a moment after rotating
+      requestAnimationFrame(() => { s = fit(); draw(); });
       ov.querySelector(".sc-bar").onclick = e => {
         const a = e.target.closest("button")?.dataset.a;
         if (a === "cancel") { window.onresize = null; resolve(close(null)); }
