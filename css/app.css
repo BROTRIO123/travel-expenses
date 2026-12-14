@@ -97,6 +97,22 @@ details pre { white-space: pre-wrap; font-size: 12px; background: #f6f7f9; paddi
 .toast { background: #1d2733; color: #fff; padding: 10px 16px; border-radius: 10px; max-width: 92vw; box-shadow: 0 4px 14px rgba(0,0,0,.2); }
 .toast.err { background: var(--danger); }
 
+/* ---------- scanner ---------- */
+body.noscroll { overflow: hidden; }
+.scanner { position: fixed; inset: 0; z-index: 25; background: #111; color: #fff; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+.sc-top { padding: 10px 14px; display: flex; flex-direction: column; gap: 2px; }
+.sc-top .small { opacity: .8; }
+.sc-stage { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 18px; }
+.sc-stage canvas { display: block; max-width: 100%; max-height: 100%; }
+.sc-stage svg { position: absolute; touch-action: none; overflow: visible; }
+.sc-stage img { max-width: 100%; max-height: 100%; object-fit: contain; background: #fff; }
+.sc-poly { fill: rgba(31, 120, 220, .18); stroke: #4aa3ff; stroke-width: 2; }
+.sc-hit { fill: transparent; cursor: grab; }
+.sc-dot { fill: #fff; stroke: #4aa3ff; stroke-width: 3; pointer-events: none; }
+.sc-bar, .sc-filters { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; padding: 10px 12px; }
+.sc-bar .btn.ghost, .sc-filters .btn.ghost { color: #fff; border-color: #555; }
+.sc-filters .btn { min-width: 90px; }
+
 /* ---------- report (English, LTR, mirrors the Excel form) ---------- */
 .report { direction: ltr; text-align: left; background: #fff; border: 1px solid var(--line); border-radius: var(--r); padding: 18px; overflow-x: auto; font-family: Arial, "Segoe UI", sans-serif; }
 .report h1 { font-size: 22px; margin: 0 0 12px; }

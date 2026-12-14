@@ -1,12 +1,14 @@
 import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, totals, period, sortedExpenses, rateOf, reimbursableNIS,
   fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
 import { LocalStore, GraphStore } from "./store.js";
-import { readReceipt, compressImage, setAzure } from "./ocr.js";
+import { readReceipt, compressImage, setAzure, pdfjs, renderPdfPage } from "./ocr.js";
+import { scanDocument } from "./scanner.js";
 import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchBoiRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
-const APP_VERSION = "2026-12-13.4";
+const APP_VERSION = "2026-12-14.1";
+const scannerOn = () => localStorage.getItem("te.scan") !== "off";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -229,25 +231,34 @@ async function addFiles(trip, files) {
     const label = files.length > 1 ? `קבלה ${i + 1} מתוך ${files.length}: ` : "";
     busy(label + "קורא את הקבלה…");
     const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    // A single photo goes through the scanner (crop, straighten, document filter, PDF)
+    let scan = null;
+    if (!isPdf && files.length === 1 && scannerOn()) {
+      busy(false);
+      scan = await scanDocument(file).catch(err => { console.warn(err); toast("הסורק נכשל, הקבלה תישמר כתמונה", "err"); return undefined; });
+      if (scan === null) return;                       // cancelled
+      busy("קורא את הקבלה…");
+    }
     const e = newExpense(trip);
     e.seq = trip.nextSeq++;
     e.needsReview = true;
-    let blob = file;
+    let blob = file, ocrFile = file;
     try {
-      if (!isPdf) blob = await compressImage(file);
-      const r = await readReceipt(file, m => {
+      if (scan) { blob = scan.pdf; ocrFile = new File([scan.jpeg], "scan.jpg", { type: "image/jpeg" }); }
+      else if (!isPdf) blob = ocrFile = await compressImage(file);
+      const r = await readReceipt(ocrFile, m => {
         if (m.status === "azure") busy(label + "מזהה את הקבלה ב-Azure…");
         else if (m.status === "recognizing text") busy(`${label}מזהה טקסט ${Math.round((m.progress || 0) * 100)}%`);
         else if (m.status) busy(label + ({ "loading language traineddata": "טוען מילון שפות (פעם ראשונה בלבד)…", "initializing api": "מאתחל זיהוי טקסט…" }[m.status] || m.status));
-      }, { compressed: isPdf ? null : blob, onAzureError: azureFallbackNotice });
+      }, { compressed: isPdf ? null : (scan ? ocrFile : blob), onAzureError: azureFallbackNotice });
       e.date = r.date || ""; e.amount = r.amount; e.merchant = r.merchant; e.category = r.category; e.description = r.description;
       if (r.currency) e.currency = r.currency;
       e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
     } catch (err) { console.warn(err); toast("לא הצלחתי לקרוא את הקבלה, מלא ידנית", "err"); }
     busy(label + "שומר את הקובץ…");
-    const ext = isPdf ? "pdf" : "jpg";
-    const name = receiptFileName(e, ext);
-    e.file = { name, mime: isPdf ? "application/pdf" : "image/jpeg", ref: await state.store.putFile(trip, name, blob), original: file.name };
+    const asPdf = isPdf || !!scan;
+    const name = receiptFileName(e, asPdf ? "pdf" : "jpg");
+    e.file = { name, mime: asPdf ? "application/pdf" : "image/jpeg", ref: await state.store.putFile(trip, name, blob), original: file.name };
     trip.expenses.push(e);
     await enqueue(() => saveTrip(trip));
     created.push(e);
@@ -314,16 +325,25 @@ async function renderExpense(tripId, eid) {
     const f = ev.target.files[0]; if (!f) return;
     busy("קורא את הקבלה…");
     try {
-      const isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
-      const r = await readReceipt(f, m => m.status === "azure" ? busy("מזהה את הקבלה ב-Azure…") : m.status === "recognizing text" && busy(`מזהה טקסט ${Math.round(m.progress * 100)}%`), { onAzureError: azureFallbackNotice });
-      newFile = { blob: isPdf ? f : await compressImage(f), isPdf, original: f.name };
+      let isPdf = f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+      let scan = null;
+      if (!isPdf && scannerOn()) {
+        busy(false);
+        scan = await scanDocument(f).catch(() => undefined);
+        if (scan === null) { ev.target.value = ""; return; }
+        busy("קורא את הקבלה…");
+      }
+      const ocrIn = scan ? new File([scan.jpeg], "scan.jpg", { type: "image/jpeg" }) : f;
+      const r = await readReceipt(ocrIn, m => m.status === "azure" ? busy("מזהה את הקבלה ב-Azure…") : m.status === "recognizing text" && busy(`מזהה טקסט ${Math.round(m.progress * 100)}%`), { onAzureError: azureFallbackNotice });
+      newFile = scan ? { blob: scan.pdf, isPdf: true, original: f.name } : { blob: isPdf ? f : await compressImage(f), isPdf, original: f.name };
+      isPdf = newFile.isPdf;
       if (!form.amount.value && r.amount) form.amount.value = r.amount;
       if (!form.date.value && r.date) form.date.value = r.date;
       if (!form.merchant.value && r.merchant) form.merchant.value = r.merchant;
       e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
       $("#pv").firstChild.replaceWith(Object.assign(document.createElement("div"), { className: "muted", textContent: f.name }));
       const url = URL.createObjectURL(newFile.blob);
-      $("#pv").insertAdjacentHTML("afterbegin", isPdf ? `<iframe src="${url}" title="קבלה"></iframe>` : `<img src="${url}" alt="קבלה">`);
+      $("#pv").insertAdjacentHTML("afterbegin", scan ? `<img src="${URL.createObjectURL(scan.jpeg)}" alt="קבלה">` : isPdf ? `<iframe src="${url}" title="קבלה"></iframe>` : `<img src="${url}" alt="קבלה">`);
       calc();
     } catch (err) { fail(err); }
     busy(false);
@@ -373,9 +393,14 @@ async function showPreview(el, trip, file) {
   const blob = await state.store.getFile(trip, file.ref);
   const url = URL.createObjectURL(blob);
   const isPdf = blob.type === "application/pdf" || /\.pdf$/i.test(file.name);
+  let src = url;
+  if (isPdf) {
+    const pdf = await pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) }).promise;
+    src = (await renderPdfPage(pdf, 1, 1.5)).toDataURL("image/jpeg", 0.85);
+  }
   el.querySelector(".muted")?.remove();
-  el.insertAdjacentHTML("afterbegin", (isPdf ? `<iframe src="${url}" title="קבלה"></iframe>` : `<img src="${url}" alt="קבלה">`) +
-    `<a class="small" dir="ltr" href="${url}" download="${esc(file.name)}" target="_blank">${esc(file.name)}</a>`);
+  el.insertAdjacentHTML("afterbegin", `<img src="${src}" alt="קבלה">` +
+    `<a class="small" dir="ltr" href="${url}" download="${esc(file.name)}" target="_blank">${esc(file.name)} · ${Math.round(blob.size / 1024)} KB</a>`);
 }
 
 /* ---------------- report ---------------- */
@@ -448,6 +473,7 @@ function renderSettings() {
       <p><b>מצב עבודה:</b> ${local ? "הדגמה מקומית. הנתונים נשמרים רק בדפדפן הזה, ולא מגיעים להנהלת חשבונות." : `מחובר כ-${esc(state.user?.name)} (${esc(state.user?.email)})`}</p>
       <p><b>אחסון:</b> ${local ? "IndexedDB בדפדפן" : cfg.storage === "sharepoint" ? `ספריית SharePoint, תיקייה "${esc(cfg.rootFolder)}"` : `OneDrive, תיקייה "${esc(cfg.rootFolder)}"`}</p>
       <p><b>זיהוי קבלות:</b> ${azureStatus()}</p>
+      <label class="chk"><input type="checkbox" id="scanOn" ${scannerOn() ? "checked" : ""}> סורק מסמכים בצילום: חיתוך הנייר, יישור, פילטר מסמך ושמירה כ-PDF</label>
       <p class="muted small">גרסה: ${APP_VERSION}</p>
       <p class="muted small">חשבוניות PDF עם טקסט (למשל מהמייל) נקראות תמיד במכשיר, בלי שימוש במכסת Azure.</p>
       ${local ? `<p class="muted small">לחיבור ל-Microsoft 365 יש למלא clientId ו-tenantId בקובץ js/config.js (ראה README).</p>` : `<button class="btn" id="logout">התנתק</button>`}
@@ -465,6 +491,7 @@ function renderSettings() {
     $("#azclear").onclick = () => { localStorage.removeItem("te.azEndpoint"); localStorage.removeItem("te.azKey"); configureAzure(); renderSettings(); };
   }
   if (!local) $("#logout").onclick = () => state.store.logout();
+  $("#scanOn").onchange = e => { localStorage.setItem("te.scan", e.target.checked ? "on" : "off"); toast("נשמר"); };
 }
 
 /* ---------------- Azure OCR ---------------- */
