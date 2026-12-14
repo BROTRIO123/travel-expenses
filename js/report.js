@@ -7,7 +7,9 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "
 
 export function reportHtml(trip) {
   const t = totals(trip), p = period(trip), rows = sortedExpenses(trip);
-  const rates = Object.entries(trip.rates || {}).filter(([c]) => c !== "NIS");
+  const rates = Object.entries(trip.rates || {}).filter(([c, r]) => c !== "NIS" && r > 0);
+  const ecbDates = [...new Set(Object.values(trip.rateInfo || {}).filter(i => i?.source === "ecb").map(i => i.date))];
+  const rateNote = trip.ratesNote || (ecbDates.length ? `ECB reference rates, ${ecbDates.map(fmtDate).join(", ")}` : "");
   const catCells = e => CATEGORIES.map(c => `<td class="num">${c.id === e.category ? fmtMoney(e.amount) : ""}</td>`).join("");
   const body = rows.map(e => {
     const r = rateOf(trip, e.currency);
@@ -45,7 +47,7 @@ export function reportHtml(trip) {
         <tr><th colspan="2">Rates in NIS</th></tr>
         ${rates.map(([c, r]) => `<tr><td class="num">${+Number(r).toFixed(4)}</td><td>${c}</td></tr>`).join("")}
         <tr><td class="num">1</td><td>NIS</td></tr>
-        ${trip.ratesNote ? `<tr><td colspan="2" class="muted small">${esc(trip.ratesNote)}</td></tr>` : ""}
+        ${rateNote ? `<tr><td colspan="2" class="muted small">${esc(rateNote)}</td></tr>` : ""}
       </table>
     </div>
     ${t.missingRates.length ? `<p class="warn">Missing exchange rate for: ${t.missingRates.join(", ")}</p>` : ""}
@@ -122,7 +124,7 @@ export async function buildXlsx(trip) {
   ws.getCell("A1").value = "Travel Expense Report"; ws.getCell("A1").font = { bold: true, size: 16 };
 
   // rates block K3:L.. (value, code), NIS last
-  const rates = [...Object.entries(trip.rates || {}).filter(([c]) => c !== "NIS"), ["NIS", 1]];
+  const rates = [...Object.entries(trip.rates || {}).filter(([c, r]) => c !== "NIS" && r > 0), ["NIS", 1]];
   ws.getCell("K2").value = "Rates in NIS"; ws.getCell("K2").font = bold;
   rates.forEach(([c, r], i) => { ws.getCell(3 + i, 11).value = r; ws.getCell(3 + i, 12).value = c; });
   const rateEnd = 3 + rates.length - 1;

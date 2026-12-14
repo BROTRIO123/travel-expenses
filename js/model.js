@@ -34,7 +34,8 @@ export function newTrip(cfg, employee) {
     department: cfg.department || "",
     startDate: "",
     endDate: "",
-    rates: { ...(cfg.defaultRates || { NIS: 1 }) },
+    rates: { NIS: 1 },        // filled automatically for every currency on the receipts
+    rateInfo: {},             // per currency: { date, source: "ecb" | "manual" }
     ratesNote: "",
     perDiem: { amount: 0, currency: "USD" },
     status: "open",          // open | submitted
@@ -114,13 +115,68 @@ export function totals(trip) {
   };
 }
 
-export function period(trip) {
-  const ds = trip.expenses.map(e => e.date).filter(Boolean).sort();
-  // Like the Excel (MIN/MAX of expense dates), widened by the trip dates when given
-  const all = [trip.startDate, trip.endDate, ...ds].filter(Boolean).sort();
-  const from = all[0] || "";
-  const to = all[all.length - 1] || "";
-  return { from, to };
+/* ---------------- trip period ----------------
+   The dates the user typed win. Otherwise the period is estimated from the receipts:
+   - flight tickets: the flight dates printed on them (not the purchase date, tickets are often bought weeks ahead);
+   - otherwise the expenses made during a trip (hotel, meals, transport), ignoring stray dates far from the rest. */
+const ON_TRIP = new Set(["hotel", "meals", "ground"]);
+const addDays = (iso, n) => { const d = new Date(iso + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+const dayDiff = (a, b) => Math.round((new Date(b + "T00:00:00Z") - new Date(a + "T00:00:00Z")) / 864e5);
+
+export function datesInText(text) {
+  const out = new Set(); let m;
+  const mk = (y, mo, d) => { y = +y; if (y < 100) y += 2000; mo = +mo; d = +d;
+    if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return; out.add(`${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`); };
+  const re1 = /\b(\d{4})-(\d{2})-(\d{2})\b/g; while ((m = re1.exec(text))) mk(m[1], m[2], m[3]);
+  const re2 = /\b(\d{1,2})[./](\d{1,2})[./](\d{4}|\d{2})\b/g; while ((m = re2.exec(text))) mk(m[3], m[2], m[1]);
+  return [...out].sort();
+}
+// Flight dates on an airfare receipt: dates after the purchase date, up to a year ahead
+export function flightDates(e) {
+  if (e.category !== "airfare" || !e.ocr?.text) return [];
+  return datesInText(e.ocr.text).filter(d => !e.date || (d > e.date && d <= addDays(e.date, 365)));
+}
+// Largest group of dates with no gap over a week (latest group on a tie)
+function mainCluster(ds) {
+  if (!ds.length) return [];
+  const groups = [[ds[0]]];
+  for (const d of ds.slice(1)) { const g = groups[groups.length - 1]; if (dayDiff(g[g.length - 1], d) > 7) groups.push([d]); else g.push(d); }
+  return groups.reduce((a, g) => g.length >= a.length ? g : a, []);
+}
+export function suggestedPeriod(trip, excludeId) {
+  const ex = trip.expenses.filter(e => e.id !== excludeId);
+  const flights = [...new Set(ex.flatMap(flightDates))].sort();
+  const onTrip = ex.filter(e => e.date && ON_TRIP.has(e.category)).map(e => e.date).sort();
+  if (flights.length) {
+    let from = flights[0], to = flights[flights.length - 1];
+    for (const d of onTrip) { if (d < from && d >= addDays(from, -3)) from = d; if (d > to && d <= addDays(to, 3)) to = d; }
+    return { from, to, source: "flights" };
+  }
+  const c = mainCluster(onTrip.length ? onTrip : ex.map(e => e.date).filter(Boolean).sort());
+  return c.length ? { from: c[0], to: c[c.length - 1], source: "receipts" } : { from: "", to: "", source: "" };
+}
+export function period(trip, excludeId) {
+  if (trip.startDate && trip.endDate) return { from: trip.startDate, to: trip.endDate, estimated: false };
+  const s = suggestedPeriod(trip, excludeId);
+  let from = trip.startDate || s.from, to = trip.endDate || s.to;
+  if (from && to && to < from) { if (trip.startDate) to = from; else from = to; }
+  return { from, to, estimated: true, source: s.source };
+}
+// Soft checks for a receipt date (never blocking): another trip whose period holds the date, or a date far from this trip
+export function dateHints(trips, trip, e, date) {
+  const out = {};
+  if (!date) return out;
+  const own = period(trip, e.id);
+  const inOwn = own.from && own.to && date >= addDays(own.from, -3) && date <= addDays(own.to, 3);
+  if (!inOwn) out.otherTrip = trips.find(t => t.id !== trip.id && t.status !== "submitted" && (() => { const p = period(t); return p.from && p.to && date >= p.from && date <= p.to; })()) || null;
+  if (own.from && own.to && ON_TRIP.has(e.category) && (date < addDays(own.from, -14) || date > addDays(own.to, 14))) out.far = own;
+  return out;
+}
+
+export function currenciesWithoutRate(trip) {
+  const need = new Set(trip.expenses.map(e => e.currency));
+  if (trip.perDiem?.amount) need.add(trip.perDiem.currency);
+  return [...need].filter(c => c && c !== "NIS" && !(trip.rates?.[c] > 0));
 }
 
 export function sortedExpenses(trip) {
@@ -214,7 +270,7 @@ export async function fileFingerprint(blob) {
    The same trip can be edited from the phone and the computer. Before writing trip.json the app reads the
    current copy and merges: expenses are matched by id and the most recently changed copy wins; deleted
    expenses are remembered in trip.deleted so they do not come back; trip details follow the newer edit. */
-const META = ["name", "purpose", "destination", "employee", "department", "startDate", "endDate", "rates", "ratesNote",
+const META = ["name", "purpose", "destination", "employee", "department", "startDate", "endDate", "rates", "rateInfo", "ratesNote",
   "perDiem", "status", "submittedAt", "authorizedBy"];
 const bare = e => { const { updatedAt, ...r } = e; return JSON.stringify(r); };
 const metaOf = t => JSON.stringify(META.map(k => t[k]));

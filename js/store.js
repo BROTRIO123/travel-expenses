@@ -47,6 +47,12 @@ export class LocalStore {
     return this.putFile(trip, name, blob);
   }
   deleteFile(trip, ref) { return this._tx("files", "readwrite", s => s.delete(ref)); }
+  async moveFile(fromTrip, toTrip, ref, name) {
+    const blob = await this.getFile(fromTrip, ref);
+    const newRef = await this.putFile(toTrip, name, blob);
+    await this.deleteFile(fromTrip, ref);
+    return newRef;
+  }
   async listFiles(trip) {
     const keys = await this._tx("files", "readonly", s => s.getAllKeys());
     return keys.filter(k => String(k).startsWith(trip.id + "/")).map(k => ({ id: k, name: String(k).slice(trip.id.length + 1) }));
@@ -194,6 +200,13 @@ export class GraphStore {
       }
     }
     throw new Error("השמירה נכשלה: הנסיעה משתנה במקביל ממכשיר אחר. רענן ונסה שוב.");
+  }
+
+  // Move a receipt into another trip's folder (OneDrive keeps the item id)
+  async moveFile(fromTrip, toTrip, ref, name) {
+    const fid = await this.tripFolder(toTrip);
+    const it = await this.api(`${this.drive}/items/${ref}`, { method: "PATCH", json: { parentReference: { id: fid }, name, "@microsoft.graph.conflictBehavior": "rename" } });
+    return it.id;
   }
 
   // Files in the trip folder (used to find receipts that are in the folder but not in the report)

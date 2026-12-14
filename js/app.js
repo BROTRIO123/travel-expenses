@@ -1,5 +1,5 @@
 import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, fmtDateLong, parseDateInput, newTrip, newExpense, findDuplicates, fileFingerprint, snapshot, stampChanges, totals, period, sortedExpenses, rateOf, reimbursableNIS,
-  fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
+  fmtMoney, fmtDate, receiptFileName, currenciesWithoutRate, dateHints, catById, payById, guessTripCurrency } from "./model.js";
 import { LocalStore, GraphStore } from "./store.js";
 import { readReceipt, compressImage, setAzure, pdfjs, renderPdfPage } from "./ocr.js";
 import { scanDocument } from "./scanner.js";
@@ -7,7 +7,7 @@ import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
-const APP_VERSION = "2026-12-14.4";
+const APP_VERSION = "2026-12-14.5";
 const scannerOn = () => localStorage.getItem("te.scan") !== "off";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -150,10 +150,6 @@ async function renderHome() {
 async function renderTripForm(id) {
   const isNew = !id;
   const trip = isNew ? newTrip(cfg, state.user?.name) : structuredClone(await getTrip(id));
-  const rateRows = () => Object.entries(trip.rates).filter(([c]) => c !== "NIS").map(([c, r]) => `
-    <div class="rate-row" data-cur="${c}"><span class="cur">${c}</span>
-      <input type="number" step="0.0001" min="0" inputmode="decimal" value="${r ?? ""}" data-rate="${c}" aria-label="שער ${c}">
-      <button type="button" class="btn ghost small" data-delrate="${c}" title="הסר">✕</button></div>`).join("");
   view.innerHTML = `
     <div class="bar"><a class="back" href="${isNew ? "#/" : `#/trip/${id}`}">→ חזרה</a><h2>${isNew ? "נסיעה חדשה" : "פרטי נסיעה"}</h2></div>
     <form class="card form" id="tf">
@@ -161,26 +157,18 @@ async function renderTripForm(id) {
       <label>פרויקט / מטרה<input name="purpose" value="${esc(trip.purpose)}" dir="auto"></label>
       <label>יעד<input name="destination" value="${esc(trip.destination)}" dir="auto"></label>
       <div class="grid2">
-        ${dateField("startDate", "מתאריך", trip.startDate)}
-        ${dateField("endDate", "עד תאריך", trip.endDate)}
+        ${dateField("startDate", "מתאריך (לא חובה)", trip.startDate)}
+        ${dateField("endDate", "עד תאריך (לא חובה)", trip.endDate)}
       </div>
+      <p class="muted small hint">אפשר להשאיר ריק: התקופה תחושב לבד מתאריכי הטיסות או מהקבלות שבזמן הנסיעה.</p>
       <div class="grid2">
         <label>שם העובד<input name="employee" value="${esc(trip.employee)}" dir="auto"></label>
         <label>מחלקה<input name="department" value="${esc(trip.department)}" dir="auto"></label>
       </div>
       <div class="grid2">
         <label>אש"ל שהתקבל<input type="number" step="0.01" min="0" inputmode="decimal" name="pdAmount" value="${trip.perDiem.amount || 0}"></label>
-        <label>מטבע אש"ל<select name="pdCurrency">${["USD", "EUR", "NIS", ...Object.keys(trip.rates)].filter((v, i, a) => a.indexOf(v) === i).map(c => `<option ${c === trip.perDiem.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
+        <label>מטבע אש"ל<select name="pdCurrency">${["USD", "EUR", "NIS", ...Object.keys(trip.rates), ...COMMON_CURRENCIES].filter((v, i, a) => a.indexOf(v) === i).map(c => `<option ${c === trip.perDiem.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
       </div>
-      <fieldset><legend>שערי המרה לשקל</legend>
-        <p class="muted small">שער אחד לכל מטבע לכל הנסיעה, כמו בטופס האקסל.</p>
-        <div id="rates">${rateRows()}</div>
-        <div class="row wrap">
-          <select id="addcur"><option value="">+ הוסף מטבע</option>${COMMON_CURRENCIES.filter(c => c !== "NIS").map(c => `<option>${c}</option>`).join("")}</select>
-          <button type="button" class="btn small" id="boi">משוך שערים מבנק ישראל</button>
-        </div>
-        <label>הערה לשערים<input name="ratesNote" value="${esc(trip.ratesNote)}" placeholder="לדוגמה: שער יציג 01/09/26" dir="auto"></label>
-      </fieldset>
       <div class="actions">
         <button class="btn primary big" type="submit">${isNew ? "צור נסיעה" : "שמור"}</button>
         ${isNew ? "" : `<button type="button" class="btn danger" id="del">מחק נסיעה</button>`}
@@ -196,33 +184,6 @@ async function renderTripForm(id) {
     dates.endDate.error(a && b && b < a ? "תאריך הסיום לא יכול להיות לפני תאריך ההתחלה" : "");
   };
   dates = wireDates(form, checkRange); checkRange();
-  const syncRates = () => $$("[data-rate]", form).forEach(i => { trip.rates[i.dataset.rate] = i.value === "" ? null : parseFloat(i.value); });
-  const redraw = () => { syncRates(); $("#rates").innerHTML = rateRows(); };
-  $("#addcur").onchange = e => { const c = e.target.value; if (c && !(c in trip.rates)) { syncRates(); trip.rates[c] = null; redraw(); } e.target.value = ""; };
-  $("#rates").onclick = e => {
-    const c = e.target.closest("[data-delrate]")?.dataset.delrate;
-    if (!c) return;
-    syncRates(); delete trip.rates[c];
-    $("#rates").innerHTML = rateRows();          // not redraw(): it would read the removed row back in
-  };
-  $("#boi").onclick = async () => {
-    syncRates();
-    const d = form.startDate.value || new Date().toISOString().slice(0, 10);
-    const curs = Object.keys(trip.rates).filter(c => c !== "NIS");
-    if (!curs.length) return toast("הוסף קודם מטבע", "err");
-    busy("מושך שערים…");
-    const got = [], bad = []; let ecbUsed = false, rateDate = "";
-    for (const c of curs) {
-      try { const r = await fetchRate(c, d); trip.rates[c] = +r.rate.toFixed(4); got.push(c); ecbUsed ||= r.source === "ecb"; rateDate = r.date; }
-      catch (e) { bad.push(`${c}: ${e.message}`); }
-    }
-    busy(false); $("#rates").innerHTML = rateRows();
-    if (got.length) {
-      form.ratesNote.value = ecbUsed ? `שער ECB ${fmtDate(rateDate)} (בנק ישראל לא זמין)` : `שער יציג בנק ישראל ${fmtDate(rateDate)}`;
-      toast(`עודכן: ${got.join(", ")} לפי ${fmtDate(rateDate)}${ecbUsed ? ". בנק ישראל לא היה זמין, נלקח שער הבנק המרכזי האירופי. בדוק לפני הגשה." : ""}`, ecbUsed ? "err" : "");
-    }
-    if (bad.length) toast(`לא הצלחתי למשוך. אפשר להקליד ידנית. ${bad.join(" | ")}`, "err");
-  };
   if (!isNew) $("#del").onclick = async () => {
     if (!confirm("למחוק את הנסיעה וכל הקבלות שלה? פעולה זו אינה הפיכה.")) return;
     busy("מוחק…");
@@ -230,13 +191,11 @@ async function renderTripForm(id) {
   };
   form.onsubmit = async e => {
     e.preventDefault();
-    syncRates();
     const f = Object.fromEntries(new FormData(form));
     if (f.startDate && f.endDate && f.endDate < f.startDate) return toast("תאריך הסיום לא יכול להיות לפני תאריך ההתחלה", "err");
     Object.assign(trip, { name: f.name.trim(), purpose: f.purpose.trim(), destination: f.destination.trim(), startDate: f.startDate, endDate: f.endDate,
-      employee: f.employee.trim(), department: f.department.trim(), ratesNote: f.ratesNote.trim(),
+      employee: f.employee.trim(), department: f.department.trim(),
       perDiem: { amount: parseFloat(f.pdAmount) || 0, currency: f.pdCurrency } });
-    if (trip.perDiem.amount && !(trip.perDiem.currency in trip.rates) && trip.perDiem.currency !== "NIS") trip.rates[trip.perDiem.currency] = null;
     busy("שומר…");
     try { await enqueue(() => saveTrip(trip)); busy(false); go(`#/trip/${trip.id}`); } catch (e) { fail(e); }
   };
@@ -250,12 +209,14 @@ async function renderTrip(id) {
     <div class="bar"><a class="back" href="#/">→ נסיעות</a><h2 dir="auto">${esc(trip.name)}</h2><a class="btn ghost small" href="#/trip/${id}/edit">עריכה</a></div>
     <div class="card summary">
       <div class="muted">${esc(trip.destination)} ${p.from ? `· ${fmtDate(p.from)} עד ${fmtDate(p.to)}` : ""} ${locked ? `· <span class="tag ok">הוגש ${fmtDate(trip.submittedAt.slice(0, 10))}</span>` : ""}</div>
+      ${p.estimated && p.from && !locked ? `<div class="estimate small">תקופה משוערת ${p.source === "flights" ? "לפי תאריכי הטיסות" : "לפי הקבלות"}.
+        <button type="button" class="linkbtn" id="okdates">אשר</button> · <a href="#/trip/${id}/edit">שנה</a></div>` : ""}
       <div class="kpis">
         <div><span>להחזר לעובד</span><b>₪ ${fmtMoney(t.dueNIS)}</b></div>
         <div><span>בכרטיס החברה</span><b>₪ ${fmtMoney(t.companyNIS)}</b></div>
         <div><span>הוצאות</span><b>${trip.expenses.length}</b></div>
       </div>
-      ${t.missingRates.length ? `<p class="warn">חסר שער המרה ל: ${t.missingRates.join(", ")}. <a href="#/trip/${id}/edit">הוסף שער</a></p>` : ""}
+      ${ratesCard(trip, locked)}
       ${t.needsReview ? `<p class="warn">${t.needsReview} הוצאות ממתינות לבדיקה שלך (מסומנות בכתום).</p>` : ""}
     </div>
     ${locked ? `<div class="card"><p>הדו"ח הוגש. כדי להוסיף או לשנות הוצאות צריך לפתוח אותו מחדש.</p><button class="btn" id="reopen">פתח מחדש</button></div>` : `
@@ -289,6 +250,11 @@ async function renderTrip(id) {
     $("#adopt").onclick = () => adoptFiles(trip, orph).catch(fail);
   }).catch(err => console.warn("orphan check", err));
 
+  wireRatesCard(trip);
+  const okd = $("#okdates");
+  if (okd) okd.onclick = async () => { trip.startDate = p.from; trip.endDate = p.to; await enqueue(() => saveTrip(trip)).catch(fail); route(); };
+  if (!locked) autoRates(trip);
+
   if (locked) {
     $("#reopen").onclick = async () => { trip.status = "open"; await enqueue(() => saveTrip(trip)); route(); };
   } else {
@@ -301,6 +267,54 @@ async function renderTrip(id) {
     document.body.ondrop = e => { e.preventDefault(); dz.classList.remove("on"); onFiles(e.dataTransfer.files); };
     $("#submit").onclick = () => submitTrip(trip).catch(fail);
   }
+}
+
+/* ---------------- exchange rates ----------------
+   Fetched by themselves for every currency on the receipts (ECB reference rate at the start of the trip).
+   They are an indication of costs in shekels; accounting settles with the employee by its own official rates. */
+const rateFailed = new Set();
+async function autoRates(trip) {
+  const need = currenciesWithoutRate(trip).filter(c => !rateFailed.has(trip.id + c));
+  if (!need.length) return;
+  const p = period(trip);
+  let changed = false;
+  for (const c of need) {
+    const d = p.from || trip.expenses.find(e => e.currency === c && e.date)?.date || "";
+    try {
+      const r = await fetchRate(c, d);
+      trip.rates[c] = +r.rate.toFixed(4);
+      trip.rateInfo = { ...(trip.rateInfo || {}), [c]: { date: r.date, source: r.source } };
+      changed = true;
+    } catch (e) { rateFailed.add(trip.id + c); console.warn("rate", c, e); }
+  }
+  if (!changed) return;
+  await enqueue(() => saveTrip(trip)).catch(fail);
+  if (new RegExp(`^#/trip/${trip.id}(/report)?$`).test(location.hash)) route();
+}
+function ratesCard(trip, locked) {
+  const missing = currenciesWithoutRate(trip);
+  const curs = [...new Set([...Object.keys(trip.rates || {}), ...missing])].filter(c => c !== "NIS");
+  if (!curs.length) return "";
+  const failed = missing.some(c => rateFailed.has(trip.id + c));
+  const info = c => { const i = trip.rateInfo?.[c]; return !i ? "" : i.source === "manual" ? "הוקלד ידנית" : `ECB ${fmtDate(i.date)}`; };
+  return `<details class="rates-card" ${failed ? "open" : ""}>
+    <summary class="small">שערי המרה: ${curs.map(c => `${c} ${trip.rates?.[c] > 0 ? trip.rates[c] : failed ? "<span class='warn'>חסר, הקלד ידנית</span>" : "<span class='muted'>נמשך…</span>"}`).join(" · ")}</summary>
+    <p class="muted small">לאינדיקציה של העלות בשקלים. נמשכים אוטומטית (שער הבנק המרכזי האירופי). הנהלת החשבונות מחשבת לפי השערים שלה.</p>
+    ${curs.map(c => `<div class="rate-row"><span class="cur">${c}</span>
+      <input type="number" step="0.0001" min="0" inputmode="decimal" value="${trip.rates?.[c] ?? ""}" data-rate="${c}" ${locked ? "disabled" : ""} aria-label="שער ${c}">
+      <span class="muted small">${info(c)}</span></div>`).join("")}
+  </details>`;
+}
+function wireRatesCard(trip) {
+  for (const i of $$("[data-rate]")) i.onchange = async () => {
+    const c = i.dataset.rate, v = parseFloat(i.value);
+    const info = { ...(trip.rateInfo || {}) };
+    if (v > 0) { trip.rates[c] = v; info[c] = { source: "manual" }; }
+    else { trip.rates = Object.fromEntries(Object.entries(trip.rates).filter(([k]) => k !== c)); info[c] = undefined; rateFailed.delete(trip.id + c); }
+    trip.rateInfo = JSON.parse(JSON.stringify(info));
+    await enqueue(() => saveTrip(trip)).catch(fail);
+    route();
+  };
 }
 
 /* ---------------- adding receipts ---------------- */
@@ -400,6 +414,30 @@ async function addFiles(trip, files) {
   }
 }
 
+/* ---------------- moving a receipt to another trip ---------------- */
+async function moveExpense(from, e, form, to) {
+  if (!to) return;
+  if (!confirm(`להעביר את הקבלה לנסיעה "${to.name}"? הקובץ יעבור לתיקייה שלה.`)) return;
+  busy("מעביר…");
+  const f = Object.fromEntries(new FormData(form));
+  const moved = structuredClone(from.expenses.find(x => x.id === e.id) || e);
+  Object.assign(moved, { amount: parseFloat(f.amount), currency: f.currency, date: f.date, category: f.category, payment: f.payment,
+    description: f.description.trim(), merchant: f.merchant.trim(), invoiceNo: f.invoiceNo.trim(), bizId: f.bizId.trim().toUpperCase() });
+  moved.seq = to.nextSeq++;
+  if (moved.file) {
+    const name = receiptFileName(moved, moved.file.name.split(".").pop());
+    moved.file.ref = await state.store.moveFile(from, to, moved.file.ref, name);
+    moved.file.name = name;
+  }
+  to.expenses.push(moved);
+  await enqueue(() => saveTrip(to));                               // first the new trip, so nothing is lost if the second save fails
+  from.expenses = from.expenses.filter(x => x.id !== e.id);
+  await enqueue(() => saveTrip(from));
+  busy(false);
+  toast(`הקבלה הועברה ל"${to.name}" כקבלה #${String(moved.seq).padStart(2, "0")}`);
+  go(`#/trip/${to.id}/expense/${moved.id}`);
+}
+
 /* ---------------- expense review / edit ---------------- */
 async function renderExpense(tripId, eid) {
   const trip = await getTrip(tripId);
@@ -419,6 +457,7 @@ async function renderExpense(tripId, eid) {
       </div>
       <form class="card form" id="ef">
         <div id="dupbox"></div>
+        <div id="hintbox"></div>
         ${e.ocr?.memory ? `<p class="muted small">בית העסק והקטגוריה נלקחו מקבלה קודמת שאישרת מאותו עוסק (${esc(e.bizId)}).</p>` : ""}
         ${e.ocr ? `<p class="muted small">${e.ocr.source === "pdf-text" ? "הנתונים נקראו מטקסט ה-PDF." : `הנתונים זוהו ${e.ocr.source === "azure" ? "ב-Azure" : "בסריקה במכשיר"} (ודאות ${e.ocr.confidence ?? "?"}%).`} בדוק ותקן לפני שמירה.</p>` : ""}
         <div class="grid2">
@@ -452,7 +491,7 @@ async function renderExpense(tripId, eid) {
   const calc = () => {
     const amt = parseFloat(form.amount.value), cur = form.currency.value, pay = form.payment.value;
     const r = rateOf(trip, cur);
-    $("#calc").innerHTML = isNaN(amt) ? "" : r == null ? `<span class="warn">אין שער ל-${cur} בנסיעה הזו. <a href="#/trip/${tripId}/edit">הוסף שער</a></span>`
+    $("#calc").innerHTML = isNaN(amt) ? "" : r == null ? `<span class="muted">השער ל-${cur} יימשך אוטומטית אחרי השמירה.</span>`
       : `= ₪ ${fmtMoney(amt * r)} ${pay === "personal" ? "· יוחזר לך" : "· שולם בכרטיס החברה, לא להחזר"}`;
   };
   const showDups = () => {
@@ -471,8 +510,22 @@ async function renderExpense(tripId, eid) {
     const dd = $("#dupdel");
     if (dd) dd.onclick = () => $("#del").click();
   };
+  // Soft hints about the date, never blocking: receipts bought well before the trip (flights, hotels, registration) are normal
+  const showHints = () => {
+    const probe = { ...e, category: form.category.value };
+    const h = dateHints(allTrips(), trip, probe, form.date.value);
+    $("#hintbox").innerHTML = [
+      h.otherTrip ? `<div class="hint-box">ייתכן שהקבלה שייכת לנסיעה <b dir="auto">${esc(h.otherTrip.name)}</b> (${fmtDate(period(h.otherTrip).from)} עד ${fmtDate(period(h.otherTrip).to)}).
+        ${locked || isNew ? "" : `<button type="button" class="btn small" id="moveto" data-to="${h.otherTrip.id}">העבר לנסיעה הזו</button>`}</div>` : "",
+      h.far && !h.otherTrip ? `<div class="hint-box muted">התאריך רחוק מתקופת הנסיעה (${fmtDate(h.far.from)} עד ${fmtDate(h.far.to)}). כדאי לוודא שהתאריך נכון.</div>` : ""
+    ].join("");
+    const mv = $("#moveto");
+    if (mv) mv.onclick = () => moveExpense(trip, e, form, state.trips.get(mv.dataset.to)).catch(fail);
+  };
   const dates = wireDates(form);
-  form.oninput = () => { calc(); showDups(); }; form.addEventListener("datechange", showDups); calc(); showDups();
+  form.oninput = () => { calc(); showDups(); showHints(); };
+  form.addEventListener("datechange", () => { showDups(); showHints(); });
+  calc(); showDups(); showHints();
   if (e.file) showPreview($("#pv"), trip, e.file).catch(() => { $("#pv .muted").textContent = "לא ניתן להציג את הקובץ"; });
 
   const att = $("#att");
@@ -525,7 +578,6 @@ async function renderExpense(tripId, eid) {
     Object.assign(e, { amount: parseFloat(f.amount), currency: f.currency, date: f.date, category: f.category, payment: f.payment,
       description: f.description.trim(), merchant: f.merchant.trim(), invoiceNo: f.invoiceNo.trim(), bizId: f.bizId.trim().toUpperCase(), needsReview: false });
     if (e.seq == null) e.seq = trip.nextSeq++;
-    if (!(e.currency in trip.rates) && e.currency !== "NIS") trip.rates[e.currency] = null;
     busy("שומר…");
     try {
       if (newFile) {
@@ -604,7 +656,7 @@ async function submitTrip(trip) {
   const problems = [];
   if (!trip.expenses.length) problems.push("אין הוצאות בנסיעה.");
   if (t.needsReview) problems.push(`${t.needsReview} הוצאות עדיין לא נבדקו.`);
-  if (t.missingRates.length) problems.push(`חסר שער המרה ל: ${t.missingRates.join(", ")}.`);
+  if (t.missingRates.length) problems.push(`חסר שער המרה ל: ${t.missingRates.join(", ")}. הקלד אותו בכרטיס "שערי המרה" במסך הנסיעה.`);
   const noFile = trip.expenses.filter(e => !e.file).length;
   if (problems.length) return toast(problems.join(" "), "err");
   const dupCount = trip.expenses.filter(e => findDuplicates(allTrips(), trip, e).length).length;
