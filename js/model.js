@@ -152,3 +152,31 @@ export function tripFolderName(trip) {
   const base = clean(trip.name) || "Trip";
   return `${base} (${trip.id.slice(-5)})`;
 }
+
+/* ---------------- duplicates ----------------
+   Two scans of the same paper never give identical files, so the check is on the data:
+   - "file": the very same file was added twice (same SHA-256 fingerprint)
+   - "data": same amount, same currency and same date
+   Searched in this trip and in all other trips. A pair the user marked "not a duplicate" is skipped. */
+export function findDuplicates(trips, trip, e) {
+  const out = [];
+  if (!e) return out;
+  const ignored = new Set(e.notDuplicateOf || []);
+  for (const t of trips) {
+    for (const o of t.expenses || []) {
+      if (o.id === e.id || ignored.has(o.id) || (o.notDuplicateOf || []).includes(e.id)) continue;
+      const sameFile = e.file?.sha && o.file?.sha && e.file.sha === o.file.sha;
+      const sameData = e.amount != null && o.amount != null && Math.abs(e.amount - o.amount) < 0.005 &&
+        e.currency === o.currency && e.date && o.date && e.date === o.date;
+      if (sameFile || sameData) out.push({ trip: t, exp: o, reason: sameFile ? "file" : "data", otherTrip: t.id !== trip.id });
+    }
+  }
+  return out;
+}
+
+export async function fileFingerprint(blob) {
+  try {
+    const h = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, "0")).join("");
+  } catch { return null; }    // crypto.subtle needs https; without it the data check still works
+}

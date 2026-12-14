@@ -1,6 +1,6 @@
 // Offline shell. App files: network first (so updates arrive), fall back to cache.
 // Libraries and OCR language data: cache first (large, change rarely). Microsoft Graph / login calls are never cached.
-const CACHE = "te-v5";
+const CACHE = "te-v6";
 self.addEventListener("install", e => self.skipWaiting());
 self.addEventListener("activate", e => e.waitUntil((async () => {
   for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);

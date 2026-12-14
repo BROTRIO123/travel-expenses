@@ -1,4 +1,4 @@
-import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, totals, period, sortedExpenses, rateOf, reimbursableNIS,
+import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, findDuplicates, fileFingerprint, totals, period, sortedExpenses, rateOf, reimbursableNIS,
   fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
 import { LocalStore, GraphStore } from "./store.js";
 import { readReceipt, compressImage, setAzure, pdfjs, renderPdfPage } from "./ocr.js";
@@ -7,7 +7,7 @@ import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
 import { fetchBoiRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
-const APP_VERSION = "2026-12-14.1";
+const APP_VERSION = "2026-12-14.2";
 const scannerOn = () => localStorage.getItem("te.scan") !== "off";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -39,6 +39,7 @@ async function loadTrips(force) {
   state.trips = new Map(list.map(t => [t.id, t]));
   state.loaded = true;
 }
+const allTrips = () => [...state.trips.values()];
 async function getTrip(id) {
   await loadTrips();
   const t = state.trips.get(id);
@@ -202,7 +203,7 @@ async function renderTrip(id) {
         <div class="row"><b dir="auto">${esc(e.description || e.merchant || "ללא תיאור")}</b><b class="amt">${fmtMoney(e.amount)} ${esc(e.currency)}</b></div>
         <div class="row small muted"><span>${fmtDate(e.date)} · ${catById(e.category).he}${e.merchant && e.description ? ` · <span dir="auto">${esc(e.merchant)}</span>` : ""}</span>
         <span>${e.payment === "personal" ? `להחזר ₪ ${fmtMoney(reimbursableNIS(trip, e))}` : "כרטיס חברה"}</span></div>
-        <div class="row small muted"><span>${e.file ? `קבלה #${String(e.seq).padStart(2, "0")}` : "<span class='warn'>ללא קבלה</span>"}</span>${e.needsReview ? `<span class="tag warnbg">לבדיקה</span>` : ""}</div>
+        <div class="row small muted"><span>${e.file ? `קבלה #${String(e.seq).padStart(2, "0")}` : "<span class='warn'>ללא קבלה</span>"}</span><span>${findDuplicates(allTrips(), trip, e).length ? `<span class="tag dup">כפילות?</span> ` : ""}${e.needsReview ? `<span class="tag warnbg">לבדיקה</span>` : ""}</span></div>
       </a>`).join("")}</div>
     <div class="actions sticky">
       <a class="btn" href="#/trip/${id}/report">📄 דו"ח והדפסה</a>
@@ -258,14 +259,18 @@ async function addFiles(trip, files) {
     busy(label + "שומר את הקובץ…");
     const asPdf = isPdf || !!scan;
     const name = receiptFileName(e, asPdf ? "pdf" : "jpg");
-    e.file = { name, mime: asPdf ? "application/pdf" : "image/jpeg", ref: await state.store.putFile(trip, name, blob), original: file.name };
+    e.file = { name, mime: asPdf ? "application/pdf" : "image/jpeg", ref: await state.store.putFile(trip, name, blob), original: file.name, sha: await fileFingerprint(file) };
     trip.expenses.push(e);
     await enqueue(() => saveTrip(trip));
     created.push(e);
   }
   busy(false);
   if (created.length === 1) go(`#/trip/${trip.id}/expense/${created[0].id}`);
-  else { toast(`נוספו ${created.length} קבלות. עבור עליהן ואשר.`); route(); }
+  else {
+    const dups = created.filter(e => findDuplicates(allTrips(), trip, e).length).length;
+    toast(`נוספו ${created.length} קבלות. עבור עליהן ואשר.${dups ? ` ${dups} מהן נראות ככפילות.` : ""}`, dups ? "err" : "");
+    route();
+  }
 }
 
 /* ---------------- expense review / edit ---------------- */
@@ -286,6 +291,7 @@ async function renderExpense(tripId, eid) {
         ${locked ? "" : `<label class="btn small">${e.file ? "החלף קובץ" : "צרף קבלה"}<input type="file" accept="image/*,application/pdf" hidden id="att"></label>`}
       </div>
       <form class="card form" id="ef">
+        <div id="dupbox"></div>
         ${e.ocr ? `<p class="muted small">${e.ocr.source === "pdf-text" ? "הנתונים נקראו מטקסט ה-PDF." : `הנתונים זוהו ${e.ocr.source === "azure" ? "ב-Azure" : "בסריקה במכשיר"} (ודאות ${e.ocr.confidence ?? "?"}%).`} בדוק ותקן לפני שמירה.</p>` : ""}
         <div class="grid2">
           <label>סכום<input name="amount" type="number" step="0.01" min="0" inputmode="decimal" required value="${e.amount ?? ""}"></label>
@@ -317,7 +323,23 @@ async function renderExpense(tripId, eid) {
     $("#calc").innerHTML = isNaN(amt) ? "" : r == null ? `<span class="warn">אין שער ל-${cur} בנסיעה הזו. <a href="#/trip/${tripId}/edit">הוסף שער</a></span>`
       : `= ₪ ${fmtMoney(amt * r)} ${pay === "personal" ? "· יוחזר לך" : "· שולם בכרטיס החברה, לא להחזר"}`;
   };
-  form.oninput = calc; calc();
+  const showDups = () => {
+    const probe = { ...e, amount: parseFloat(form.amount.value), currency: form.currency.value, date: form.date.value };
+    const d = findDuplicates(allTrips(), trip, probe);
+    $("#dupbox").innerHTML = !d.length ? "" : `<div class="dupwarn">
+      <b>ייתכן שזו כפילות</b>
+      ${d.map(x => `<div class="small">${x.reason === "file" ? "אותו קובץ בדיוק כמו" : "אותו סכום, מטבע ותאריך כמו"}
+        <a href="#/trip/${x.trip.id}/expense/${x.exp.id}">${x.exp.seq ? `קבלה #${String(x.exp.seq).padStart(2, "0")}` : "הוצאה"}: <bdi>${esc(x.exp.description || x.exp.merchant)}</bdi>, ${fmtDate(x.exp.date)}, ${fmtMoney(x.exp.amount)} ${esc(x.exp.currency)}</a>
+        ${x.otherTrip ? ` (בנסיעה <bdi>${esc(x.trip.name)}</bdi>)` : ""}</div>`).join("")}
+      ${locked ? "" : `<div class="actions">${isNew ? "" : `<button type="button" class="btn danger small" id="dupdel">מחק את ההוצאה הזו</button>`}
+        <button type="button" class="btn small" id="dupok">זו לא כפילות</button></div>`}
+    </div>`;
+    const ok = $("#dupok");
+    if (ok) ok.onclick = () => { e.notDuplicateOf = [...new Set([...(e.notDuplicateOf || []), ...d.map(x => x.exp.id)])]; showDups(); toast("סומן. לחץ שמור כדי לשמור את הסימון"); };
+    const dd = $("#dupdel");
+    if (dd) dd.onclick = () => $("#del").click();
+  };
+  form.oninput = () => { calc(); showDups(); }; calc(); showDups();
   if (e.file) showPreview($("#pv"), trip, e.file).catch(() => { $("#pv .muted").textContent = "לא ניתן להציג את הקובץ"; });
 
   const att = $("#att");
@@ -450,8 +472,9 @@ async function submitTrip(trip) {
   if (t.missingRates.length) problems.push(`חסר שער המרה ל: ${t.missingRates.join(", ")}.`);
   const noFile = trip.expenses.filter(e => !e.file).length;
   if (problems.length) return toast(problems.join(" "), "err");
+  const dupCount = trip.expenses.filter(e => findDuplicates(allTrips(), trip, e).length).length;
   const who = cfg.accountingEmails?.length && state.store.kind === "graph" ? `\nהתיקייה תשותף לקריאה עם: ${cfg.accountingEmails.join(", ")}` : "";
-  if (!confirm(`להגיש את הדו"ח? סכום להחזר: ₪ ${fmtMoney(t.dueNIS)}${noFile ? `\nשים לב: ${noFile} הוצאות ללא קבלה.` : ""}${who}`)) return;
+  if (!confirm(`להגיש את הדו"ח? סכום להחזר: ₪ ${fmtMoney(t.dueNIS)}${noFile ? `\nשים לב: ${noFile} הוצאות ללא קבלה.` : ""}${dupCount ? `\nשים לב: ${dupCount} הוצאות נראות ככפילות (מסומנות "כפילות?" ברשימה).` : ""}${who}`)) return;
   busy("מגיש…");
   trip.status = "submitted";
   trip.submittedAt = new Date().toISOString();
