@@ -101,6 +101,17 @@ details pre { white-space: pre-wrap; font-size: 12px; background: #f6f7f9; paddi
 .toast { background: #1d2733; color: #fff; padding: 10px 16px; border-radius: 10px; max-width: 92vw; box-shadow: 0 4px 14px rgba(0,0,0,.2); }
 .toast.err { background: var(--danger); }
 
+/* ---------- date field: dd/mm/yyyy text + calendar button ---------- */
+.datef-l { display: flex; flex-direction: column; gap: 4px; font-size: 14px; color: var(--muted); }
+.datef { position: relative; display: flex; align-items: stretch; }
+.datef-t { flex: 1; min-width: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.datef-b { position: relative; flex: none; width: 46px; display: flex; align-items: center; justify-content: center; font-size: 20px;
+  border: 1px solid var(--line); border-radius: 10px; margin-inline-start: 6px; background: #fff; cursor: pointer; }
+.datef-n { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; padding: 0; border: 0; }
+.datef-n::-webkit-calendar-picker-indicator { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; }
+.datef-err { color: var(--danger); font-size: 13px; font-weight: 600; }
+.datef-l.bad .datef-t { border-color: var(--danger); background: #fff5f5; }
+
 /* ---------- scanner ---------- */
 body.noscroll { overflow: hidden; }
 .scanner { position: fixed; inset: 0; z-index: 25; background: #111; color: #fff; display: flex; flex-direction: column;
@@ -147,29 +158,38 @@ body.noscroll { overflow: hidden; }
 .rep-receipt .cap { font-size: 12px; font-weight: 700; margin-bottom: 8px; text-align: left; }
 .rep-receipt img { max-width: 100%; max-height: 900px; object-fit: contain; border: 1px solid #ddd; }
 
-@page { size: A4 landscape; margin: 10mm; }
-@page receipt { size: A4 portrait; margin: 10mm; }
+/* One print layout for every device. Safari on iPhone and iPad ignores a landscape page setting and always
+   prints portrait, so the report is designed for portrait A4 everywhere: the same PDF from phone and computer. */
+@page { size: A4 portrait; margin: 10mm; }
 @media print {
   html, body { background: #fff; }
   .noprint, .top, .actions.sticky, #busy, #toasts { display: none !important; }
-  main { max-width: none; padding: 0; }
-  .report { border: 0; padding: 0; overflow: visible; }
-  .rep-table th { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-  .rep-table tr { break-inside: avoid; }
-  .rep-receipt { break-inside: avoid; }
-  .rep-receipt img { max-height: 230mm; max-width: 100%; }
-}
-/* Safari on iPhone and iPad ignores "A4 landscape" and prints portrait: shrink the table so all 14 columns fit */
-@media print and (orientation: portrait) {
-  .report table { font-size: 7.5pt; }
-  .rep-head { gap: 10px; flex-wrap: nowrap; }
-  .kv th { padding-right: 6px; white-space: normal; }
-  .kv td { min-width: 0; }
-  .kv .sign { min-width: 90px; }
-  .rep-table { table-layout: auto; width: 100%; }
-  .rep-table th { font-size: 6.5pt; padding: 2px; }
-  .rep-table td { padding: 2px; white-space: normal; }
+  main { max-width: none; padding: 0; margin: 0; }
+  .report { border: 0; padding: 0; overflow: visible; width: 100%; }
+  .report h1 { font-size: 15pt; margin: 0 0 3mm; }
+  .report table { font-size: 7pt; }
+  .rep-head { display: grid; grid-template-columns: 1.25fr 1.15fr 0.6fr; gap: 4mm; flex-wrap: nowrap; margin-bottom: 3mm; }
+  .kv { width: 100%; }
+  .kv th { padding: 1mm 2mm 1mm 0; white-space: normal; width: 45%; }
+  .kv td { min-width: 0; padding: 1mm; }
+  .kv .due th, .kv .due td { font-size: 8.5pt; }
+  .kv.rates th, .kv.rates td { width: auto; }
+  .kv .sign { min-width: 0; height: 5mm; }
+  .rep-table { table-layout: auto; width: 99.5%; }
+  .rep-table th { font-size: 6pt; padding: 0.8mm 0.6mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .rep-table td { padding: 0.8mm 0.6mm; white-space: normal; }
+  .rep-table td.desc { width: 20%; }
   .rep-table td.desc { min-width: 0; }
   .rep-table td.num { white-space: nowrap; }
   .rep-table tfoot .due td { font-size: 8pt; }
+  .rep-table tr { break-inside: avoid; }
+  .report > .muted.small, .report p.small { font-size: 7pt; }
+  .rep-receipt { break-before: page; break-inside: avoid; page: auto; padding-top: 0; }
+  .rep-receipt .cap { font-size: 8pt; margin-bottom: 2mm; }
+  .rep-receipt img { max-width: 100%; max-height: 240mm; width: auto; height: auto; }
 }
+.form .datef-l { margin-bottom: 12px; }
+.form .datef input { margin-top: 0; }
+.form .datef-n { display: block; }
+.form .datef .datef-t { padding: 10px 4px; text-align: center; }
+.datef-b { width: 40px; margin-inline-start: 4px; font-size: 18px; }

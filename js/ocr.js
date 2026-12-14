@@ -111,11 +111,16 @@ export async function readReceipt(file, onProgress, opts = {}) {
       }
       const a = await analyzeReceipt(azure.endpoint, azure.authHeaders, blob, onProgress);
       const local = parseReceipt(a.text);        // fills anything the model did not return
-      const category = guessCategory(a.text + "\n" + a.merchant) !== "misc" ? guessCategory(a.text + "\n" + a.merchant) : (a.categoryHint || "misc");
+      // Category from the words on the receipt. Azure labels most shop receipts "Meal", so its hint is only used for hotels and transport.
+      let c = classify(a.text + "\n" + a.merchant);
+      if (!c.matched && (a.categoryHint === "hotel" || a.categoryHint === "ground")) c = { category: a.categoryHint, description: DESC_HE[a.categoryHint] };
+      // Business name: the legal name next to the company number if printed, otherwise Azure's reading
+      const merchant = findLegalName(a.text) || a.merchant || local.merchant;
       return {
         text: a.text, source: "azure", confidence: a.confidence,
         date: a.date || local.date, amount: a.amount ?? local.amount, currency: a.currency || local.currency,
-        merchant: (a.merchant || local.merchant).replace(/\s+/g, " ").slice(0, 40), category, description: DESC_HE[category]
+        merchant: merchant.replace(/\s+/g, " ").slice(0, 60), category: c.category, description: c.description,
+        bizId: local.bizId, invoiceNo: local.invoiceNo
       };
     } catch (e) {
       console.warn("Azure OCR failed, using on-device OCR", e);
@@ -224,18 +229,61 @@ export function findCurrency(text) {
 }
 
 const CAT_KW = [
+  // office supplies first: generic shop receipts are otherwise easily taken for meals
+  ["misc", /צרכי\s*משרד|ציוד\s*משרד|ציוד\s*משרדי|כלי\s*כתיבה|מכשירי\s*כתיבה|office\s*(supplies|depot)|stationery|bürobedarf|schreibwaren|papeterie/i, "ציוד משרדי"],
   ["hotel", /hotel|hostel|motel|übernachtung|accommodation|booking\.com|airbnb|marriott|hilton|ibis|novotel|radisson|מלון|לינה/i],
   ["airfare", /airline|airways|lufthansa|el\s?al|arkia|israir|ryanair|easyjet|wizz|eurowings|boarding|flight|flug|טיסה|כרטיס טיסה|baggage|gepäck/i],
   ["conference", /conference|konferenz|messe|registration|exhibition|summit|congress|seminar|ticket.*(event|messe)|smm|כנס/i],
-  ["ground", /taxi|uber|bolt|free\s?now|lyft|cab\b|deutsche\s?bahn|\bdb\b|bahn|hvv|mvg|bvg|s-bahn|u-bahn|train|zug|tageskarte|fahrkarte|fahrschein|ticket|metro|bus\b|tankstelle|fuel|benzin|diesel|shell|aral|parking|parken|rental|hertz|avis|sixt|europcar|מונית|רכבת|דלק|חניה|אוטובוס/i],
-  ["meals", /restaurant|café|cafe|kaffee|coffee|bäckerei|backerei|bakery|bistro|bar\b|pizza|burger|sushi|imbiss|edeka|rewe|kaufland|lidl|aldi|netto|penny|spar|starbucks|mcdonald|lounge|speisen|getränke|food|meal|tip|trinkgeld|מסעדה|קפה|ארוחה|אוכל/i]
+  ["ground", /taxi|uber|bolt|free\s?now|lyft|cab\b|deutsche\s?bahn|\bdb\b|bahn|hvv|mvg|bvg|s-bahn|u-bahn|train|zug|tageskarte|fahrkarte|fahrschein|ticket|metro|bus\b|tankstelle|fuel|benzin|diesel|shell|aral|parking|parken|rental|hertz|avis|sixt|europcar|מונית|רכבת|דלק|חניה|אוטובוס|סונול|דור\s*אלון|תחנת\s*דלק/i],
+  ["meals", /restaurant|café|cafe|kaffee|coffee|bäckerei|backerei|bakery|bistro|bar\b|pizza|burger|sushi|imbiss|edeka|rewe|kaufland|lidl|aldi|netto|penny|spar|starbucks|mcdonald|lounge|speisen|getränke|food|meal|tip|trinkgeld|מסעדה|קפה|ארוחה|אוכל|מאפה|בורגר|פיצה|שתיה|שתייה/i]
 ];
-export function guessCategory(text) {
-  for (const [id, re] of CAT_KW) if (re.test(text)) return id;
-  return "misc";
+// -> { category, description, matched } ; matched=false means nothing in the text pointed to a category
+export function classify(text) {
+  for (const [id, re, desc] of CAT_KW) if (re.test(text)) return { category: id, description: desc || DESC_HE[id], matched: true };
+  return { category: "misc", description: "", matched: false };
+}
+export function guessCategory(text) { return classify(text).category; }
+
+// Company / VAT number of the business: Israeli ח.פ / ע.מ / עוסק מורשה (9 digits) or a European VAT / tax id.
+export function findBizId(text) {
+  const t = text.replace(/[״"]/g, '"');
+  let m = t.match(/(?:ח\.?\s?פ\.?|ח"פ|ע\.?\s?מ\.?|ע"מ|עוסק\s*מורשה|מס['׳]?\s*עוסק|ע\.?\s?ר\.?|ע"ר)\s*(?:מס['׳]?|מספר)?\s*[:.#]?\s*(\d{8,9}|\d{2,3}[-\s]\d{6,7}(?:-\d)?)(?!\d)/);
+  if (m) { const d = m[1].replace(/\D/g, ""); if (d.length >= 8 && d.length <= 9) return d.padStart(9, "0"); }
+  m = t.match(/\b(?:VAT\s*reg(?:istration)?\.?\s*(?:No|Number|ID)?|VAT\s*(?:No|Number|ID)|VAT|USt[-\s]?Id(?:[-\s]?Nr)?|UID|TVA|IVA|BTW|P\.?\s?IVA|NIF|CIF|MwSt[-\s]?Nr|Tax\s*(?:ID|No|Number))\b\.?\s*[:.#]?\s*([A-Z]{2}[ -]?\d[\d -]{5,13}\d(?:B\d{2})?|\d[\d \/-]{6,14}\d)(?![\dA-Za-z])/i);
+  if (m) return m[1].replace(/[\s\/-]/g, "").toUpperCase();
+  return "";
 }
 
-const SKIP_MERCHANT = /^(rechnung|quittung|beleg|kassenbon|receipt|invoice|tax invoice|bon|kasse|filiale|tel|fax|www\.|http|ust|steuer|datum|date|חשבונית|קבלה|מס|עוסק|ח\.?פ)/i;
+// Invoice / receipt number printed on the document.
+export function findInvoiceNo(text) {
+  const t = text.replace(/[״"]/g, '"');
+  const pats = [
+    /(?:חשבונית(?:\s*מס)?(?:\s*[\/-]?\s*קבלה)?|קבלה(?=\s*(?:מס['׳]?|מספר|#|:))|חשבון\s*עסקה)\s*(?:מס['׳]?|מספר|#)?\s*[:#]?[^\d\n]{0,15}\n?[^\d\n]{0,15}(\d{4,12})\b/,
+    /\b(?:invoice|receipt|bill)(?:\s*(?:receipt|invoice))?\s*(?:no\.?|number|nr\.?|#)?\s*[:#]?\s*([A-Z]{0,6}\d[\dA-Z\/-]{3,20})/i,
+    /\b(?:rechnung(?:s)?[-\s]?(?:nr|nummer)\.?|beleg[-\s]?(?:nr|nummer)\.?|bon[-\s]?nr\.?|quittung[-\s]?nr\.?)\s*[:#]?\s*([A-Z]{0,4}\d[\dA-Z\/-]{2,20})/i,
+    /\b(?:rechnung|beleg|quittung)\b[^\n]{0,10}\n?\s*nr\.?\s*[:#]?\s*(\d[\d\/-]{3,20})/i
+  ];
+  for (const re of pats) {
+    const m = t.match(re);
+    if (m && !/^\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}$/.test(m[1])) return m[1].toUpperCase();
+  }
+  return "";
+}
+
+// The legal name of the business usually sits on the same line as "בע"מ / Ltd / GmbH ...".
+const LEGAL = /(בע["״']?מ|\bltd\b\.?|\blimited\b|\bgmbh\b|\bag\b|\binc\b\.?|\bllc\b|\bplc\b|\bs\.a\.?\b|\bb\.v\.?\b|\bsarl\b|\bs\.?r\.?l\.?\b|\bkg\b|\bn\.v\.?\b|\bsp\.\s?z\s?o\.?o\.?)/i;
+const CUSTOMER = /^(to\b|bill\s*to|sold\s*to|customer|kunde|לכבוד|שם\s*הלקוח|לקוח)|לכבוד|\bto:/i;
+export function findLegalName(text) {
+  const lines = text.split(/\r?\n/).map(l => l.replace(/\s+/g, " ").trim()).filter(Boolean).slice(0, 25);
+  for (const l of lines) {
+    if (!LEGAL.test(l) || CUSTOMER.test(l)) continue;
+    const name = l.replace(/^(from|von|מאת)\s*:?\s*/i, "").replace(/\s*(tel|phone|fax|טל['׳]?|טלפון)\b.*$/i, "").trim();
+    if ((name.match(/[A-Za-zÀ-ÿא-ת]/g) || []).length >= 4 && name.length <= 60) return name;
+  }
+  return "";
+}
+
+const SKIP_MERCHANT = /^(duplicate|original|copy|kopie|rechnung|quittung|beleg|kassenbon|receipt|invoice|tax invoice|bon|kasse|filiale|tel|fax|www\.|http|ust|steuer|datum|date|חשבונית|קבלה|מס|עוסק|ח\.?פ)/i;
 export function findMerchant(text) {
   const lines = text.split(/\r?\n/).map(l => l.replace(/[|_*=~<>]+/g, " ").replace(/\s+/g, " ").trim());
   for (const l of lines.slice(0, 8)) {
@@ -249,13 +297,15 @@ export function findMerchant(text) {
 const DESC_HE = { airfare: "טיסה", hotel: "מלון", ground: "תחבורה", meals: "אוכל", conference: "כנס", misc: "" };
 
 export function parseReceipt(text) {
-  const category = guessCategory(text);
+  const c = classify(text);
   return {
     date: findDate(text),
     amount: findTotal(text),
     currency: findCurrency(text),
-    merchant: findMerchant(text),
-    category,
-    description: DESC_HE[category]
+    merchant: findLegalName(text) || findMerchant(text),
+    category: c.category,
+    description: c.description,
+    bizId: findBizId(text),
+    invoiceNo: findInvoiceNo(text)
   };
 }

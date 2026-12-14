@@ -1,13 +1,13 @@
-import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, newTrip, newExpense, findDuplicates, fileFingerprint, snapshot, stampChanges, totals, period, sortedExpenses, rateOf, reimbursableNIS,
+import { CATEGORIES, PAYMENTS, COMMON_CURRENCIES, fmtDateLong, parseDateInput, newTrip, newExpense, findDuplicates, fileFingerprint, snapshot, stampChanges, totals, period, sortedExpenses, rateOf, reimbursableNIS,
   fmtMoney, fmtDate, receiptFileName, catById, payById, guessTripCurrency } from "./model.js";
 import { LocalStore, GraphStore } from "./store.js";
 import { readReceipt, compressImage, setAzure, pdfjs, renderPdfPage } from "./ocr.js";
 import { scanDocument } from "./scanner.js";
 import { reportHtml, appendReceipts, buildXlsx } from "./report.js";
-import { fetchBoiRate } from "./rates.js";
+import { fetchRate } from "./rates.js";
 
 const cfg = window.APP_CONFIG;
-const APP_VERSION = "2026-12-14.3";
+const APP_VERSION = "2026-12-14.4";
 const scannerOn = () => localStorage.getItem("te.scan") !== "off";
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -52,6 +52,52 @@ async function saveTrip(trip) {
   await state.store.saveTrip(trip);                  // OneDrive: merged with changes made on other devices
   state.trips.set(trip.id, trip);
   state.base.set(trip, snapshot(trip));
+}
+
+/* ---------------- date fields ----------------
+   Always dd/mm/yyyy, whatever the language of the phone, computer or browser. The native date input is only
+   used, invisibly, as the calendar picker behind the 📅 button. The ISO value goes in a hidden input (the form field). */
+function dateField(name, label, iso, { required = false } = {}) {
+  return `<div class="datef-l"><label for="dt-${name}">${label}</label><div class="datef">
+    <input type="text" id="dt-${name}" class="datef-t" inputmode="numeric" autocomplete="off" placeholder="dd/mm/yyyy" maxlength="10" dir="ltr" value="${fmtDateLong(iso)}" ${required ? "required" : ""}>
+    <span class="datef-b" title="בחר בלוח השנה">📅<input type="date" class="datef-n" tabindex="-1" aria-label="${label}: לוח שנה" value="${iso || ""}"></span>
+    <input type="hidden" name="${name}" value="${iso || ""}"></div>
+    <small class="datef-err" hidden></small></div>`;
+}
+// onChange(name) runs after every valid change. Returns { set(name, iso), error(name, msg) }.
+function wireDates(root, onChange = () => {}) {
+  const f = {};
+  for (const box of root.querySelectorAll(".datef-l")) {
+    const t = box.querySelector(".datef-t"), n = box.querySelector(".datef-n"), h = box.querySelector("input[type=hidden]"), err = box.querySelector(".datef-err");
+    const name = h.name;
+    const showErr = msg => { t.setCustomValidity(msg || ""); err.textContent = msg || ""; err.hidden = !msg; box.classList.toggle("bad", !!msg); };
+    const apply = (iso, fromText) => {
+      if (iso === null) { h.value = ""; showErr(fromText && t.value.replace(/\D/g, "").length >= 6 ? "תאריך לא תקין. הקלד בפורמט dd/mm/yyyy" : ""); return; }
+      h.value = iso; n.value = iso; showErr("");
+      if (!fromText) t.value = fmtDateLong(iso);
+      onChange(name);
+      t.dispatchEvent(new Event("datechange", { bubbles: true }));
+    };
+    t.addEventListener("input", ev => {
+      // typing digits only: add the slashes automatically (02092026 -> 02/09/2026)
+      if (ev.inputType !== "deleteContentBackward" && /^\d+$/.test(t.value.replace(/\//g, "")) && !/\/\d?\//.test(t.value)) {
+        const d = t.value.replace(/\D/g, "").slice(0, 8);
+        t.value = d.slice(0, 2) + (d.length > 2 ? "/" + d.slice(2, 4) : "") + (d.length > 4 ? "/" + d.slice(4) : "");
+      }
+      const v = t.value.replace(/\D/g, "");
+      apply(v.length === 6 && !/[\/.-]/.test(t.value) ? parseDateInput(v) : (v.length >= 6 ? parseDateInput(t.value) : null), true);
+    });
+    t.addEventListener("blur", () => {
+      const iso = parseDateInput(t.value);
+      if (iso) { t.value = fmtDateLong(iso); apply(iso); }
+      else if (t.value.trim()) showErr("תאריך לא תקין. הקלד בפורמט dd/mm/yyyy");
+      else { h.value = ""; showErr(""); onChange(name); }
+    });
+    n.addEventListener("click", () => { try { n.showPicker(); } catch {} });
+    n.addEventListener("change", () => { if (n.value) apply(n.value); });
+    f[name] = { set: iso => apply(iso || null), error: showErr, input: t, native: n, hidden: h };
+  }
+  return f;
 }
 
 /* ---------------- router ---------------- */
@@ -115,8 +161,8 @@ async function renderTripForm(id) {
       <label>פרויקט / מטרה<input name="purpose" value="${esc(trip.purpose)}" dir="auto"></label>
       <label>יעד<input name="destination" value="${esc(trip.destination)}" dir="auto"></label>
       <div class="grid2">
-        <label>מתאריך<input type="date" name="startDate" value="${trip.startDate}"></label>
-        <label>עד תאריך<input type="date" name="endDate" value="${trip.endDate}"></label>
+        ${dateField("startDate", "מתאריך", trip.startDate)}
+        ${dateField("endDate", "עד תאריך", trip.endDate)}
       </div>
       <div class="grid2">
         <label>שם העובד<input name="employee" value="${esc(trip.employee)}" dir="auto"></label>
@@ -141,23 +187,41 @@ async function renderTripForm(id) {
       </div>
     </form>`;
   const form = $("#tf");
-  const syncMin = () => { form.endDate.min = form.startDate.value || ""; if (form.endDate.value && form.startDate.value && form.endDate.value < form.startDate.value) form.endDate.value = form.startDate.value; };
-  form.startDate.onchange = syncMin; syncMin();
+  // the end date is checked the moment either date is chosen, not only when saving
+  let dates;
+  const checkRange = () => {
+    const a = form.startDate.value, b = form.endDate.value;
+    dates.endDate.native.min = a || "";
+    if (dates.endDate.input.validationMessage && !/סיום/.test(dates.endDate.input.validationMessage)) return;   // a format error is shown
+    dates.endDate.error(a && b && b < a ? "תאריך הסיום לא יכול להיות לפני תאריך ההתחלה" : "");
+  };
+  dates = wireDates(form, checkRange); checkRange();
   const syncRates = () => $$("[data-rate]", form).forEach(i => { trip.rates[i.dataset.rate] = i.value === "" ? null : parseFloat(i.value); });
   const redraw = () => { syncRates(); $("#rates").innerHTML = rateRows(); };
   $("#addcur").onchange = e => { const c = e.target.value; if (c && !(c in trip.rates)) { syncRates(); trip.rates[c] = null; redraw(); } e.target.value = ""; };
-  $("#rates").onclick = e => { const c = e.target.dataset.delrate; if (c) { syncRates(); delete trip.rates[c]; redraw(); } };
+  $("#rates").onclick = e => {
+    const c = e.target.closest("[data-delrate]")?.dataset.delrate;
+    if (!c) return;
+    syncRates(); delete trip.rates[c];
+    $("#rates").innerHTML = rateRows();          // not redraw(): it would read the removed row back in
+  };
   $("#boi").onclick = async () => {
     syncRates();
     const d = form.startDate.value || new Date().toISOString().slice(0, 10);
-    busy("מושך שערים מבנק ישראל…");
-    const got = [], bad = [];
-    for (const c of Object.keys(trip.rates).filter(c => c !== "NIS")) {
-      try { const r = await fetchBoiRate(c, d); trip.rates[c] = +r.rate.toFixed(4); got.push(`${c} ${r.date}`); } catch (e) { bad.push(c); }
+    const curs = Object.keys(trip.rates).filter(c => c !== "NIS");
+    if (!curs.length) return toast("הוסף קודם מטבע", "err");
+    busy("מושך שערים…");
+    const got = [], bad = []; let ecbUsed = false, rateDate = "";
+    for (const c of curs) {
+      try { const r = await fetchRate(c, d); trip.rates[c] = +r.rate.toFixed(4); got.push(c); ecbUsed ||= r.source === "ecb"; rateDate = r.date; }
+      catch (e) { bad.push(`${c}: ${e.message}`); }
     }
-    busy(false); redraw();
-    if (got.length) { form.ratesNote.value = `שער יציג בנק ישראל ${fmtDate(d)}`; toast("עודכן: " + got.join(", ")); }
-    if (bad.length) toast(`לא הצלחתי למשוך: ${bad.join(", ")}. אפשר להקליד ידנית.`, "err");
+    busy(false); $("#rates").innerHTML = rateRows();
+    if (got.length) {
+      form.ratesNote.value = ecbUsed ? `שער ECB ${fmtDate(rateDate)} (בנק ישראל לא זמין)` : `שער יציג בנק ישראל ${fmtDate(rateDate)}`;
+      toast(`עודכן: ${got.join(", ")} לפי ${fmtDate(rateDate)}${ecbUsed ? ". בנק ישראל לא היה זמין, נלקח שער הבנק המרכזי האירופי. בדוק לפני הגשה." : ""}`, ecbUsed ? "err" : "");
+    }
+    if (bad.length) toast(`לא הצלחתי למשוך. אפשר להקליד ידנית. ${bad.join(" | ")}`, "err");
   };
   if (!isNew) $("#del").onclick = async () => {
     if (!confirm("למחוק את הנסיעה וכל הקבלות שלה? פעולה זו אינה הפיכה.")) return;
@@ -248,7 +312,22 @@ async function ocrInto(e, ocrFile, label, compressed) {
   }, { compressed, onAzureError: azureFallbackNotice });
   e.date = r.date || ""; e.amount = r.amount; e.merchant = r.merchant; e.category = r.category; e.description = r.description;
   if (r.currency) e.currency = r.currency;
+  e.invoiceNo = r.invoiceNo || ""; e.bizId = r.bizId || "";
   e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
+  // Same business as a receipt the user already checked: reuse the name and category they confirmed
+  const known = rememberedBusiness(e.bizId, e.id);
+  if (known) {
+    if (known.merchant) e.merchant = known.merchant;
+    e.category = known.category; e.description = known.description || e.description;
+    e.ocr.memory = true;
+  }
+}
+function rememberedBusiness(bizId, skipId) {
+  if (!bizId) return null;
+  let best = null;
+  for (const t of allTrips()) for (const o of t.expenses || [])
+    if (o.id !== skipId && o.bizId === bizId && !o.needsReview && (!best || (o.updatedAt || "") > (best.updatedAt || ""))) best = o;
+  return best;
 }
 
 // Receipt files that are in the trip folder but not in the report (for example after two devices
@@ -340,18 +419,23 @@ async function renderExpense(tripId, eid) {
       </div>
       <form class="card form" id="ef">
         <div id="dupbox"></div>
+        ${e.ocr?.memory ? `<p class="muted small">בית העסק והקטגוריה נלקחו מקבלה קודמת שאישרת מאותו עוסק (${esc(e.bizId)}).</p>` : ""}
         ${e.ocr ? `<p class="muted small">${e.ocr.source === "pdf-text" ? "הנתונים נקראו מטקסט ה-PDF." : `הנתונים זוהו ${e.ocr.source === "azure" ? "ב-Azure" : "בסריקה במכשיר"} (ודאות ${e.ocr.confidence ?? "?"}%).`} בדוק ותקן לפני שמירה.</p>` : ""}
         <div class="grid2">
           <label>סכום<input name="amount" type="number" step="0.01" min="0" inputmode="decimal" required value="${e.amount ?? ""}"></label>
           <label>מטבע<select name="currency">${currencies.map(c => `<option ${c === e.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
         </div>
-        <label>תאריך<input name="date" type="date" required value="${e.date}"></label>
+        ${dateField("date", "תאריך", e.date, { required: true })}
         <fieldset><legend>קטגוריה</legend><div class="seg">${CATEGORIES.map(c => `
           <label><input type="radio" name="category" value="${c.id}" ${c.id === e.category ? "checked" : ""}><span>${c.he}</span></label>`).join("")}</div></fieldset>
         <fieldset><legend>אמצעי תשלום</legend><div class="seg two">${PAYMENTS.map(p => `
           <label><input type="radio" name="payment" value="${p.id}" ${p.id === e.payment ? "checked" : ""}><span>${p.he}</span></label>`).join("")}</div></fieldset>
         <label>תיאור ההוצאה<input name="description" value="${esc(e.description)}" placeholder="לדוגמה: ארוחת צהריים עם לקוח" dir="auto"></label>
         <label>בית העסק<input name="merchant" value="${esc(e.merchant)}" dir="auto"></label>
+        <div class="grid2">
+          <label>מס' חשבונית / קבלה<input name="invoiceNo" value="${esc(e.invoiceNo)}" dir="ltr" autocomplete="off"></label>
+          <label>ח.פ / ע.מ / VAT של העסק<input name="bizId" value="${esc(e.bizId)}" dir="ltr" autocomplete="off"></label>
+        </div>
         <p class="calc muted" id="calc"></p>
         ${e.ocr?.text ? `<details><summary>הטקסט שזוהה</summary><pre dir="auto">${esc(e.ocr.text)}</pre></details>` : ""}
         ${locked ? `<p class="warn">הדו"ח הוגש. פתח אותו מחדש כדי לערוך.</p>` : `
@@ -372,11 +456,11 @@ async function renderExpense(tripId, eid) {
       : `= ₪ ${fmtMoney(amt * r)} ${pay === "personal" ? "· יוחזר לך" : "· שולם בכרטיס החברה, לא להחזר"}`;
   };
   const showDups = () => {
-    const probe = { ...e, amount: parseFloat(form.amount.value), currency: form.currency.value, date: form.date.value };
+    const probe = { ...e, amount: parseFloat(form.amount.value), currency: form.currency.value, date: form.date.value, invoiceNo: form.invoiceNo.value.trim(), bizId: form.bizId.value.trim() };
     const d = findDuplicates(allTrips(), trip, probe);
     $("#dupbox").innerHTML = !d.length ? "" : `<div class="dupwarn">
       <b>ייתכן שזו כפילות</b>
-      ${d.map(x => `<div class="small">${x.reason === "file" ? "אותו קובץ בדיוק כמו" : "אותו סכום, מטבע ותאריך כמו"}
+      ${d.map(x => `<div class="small">${x.reason === "file" ? "אותו קובץ בדיוק כמו" : x.reason === "invoice" ? `אותו מספר חשבונית (${esc(x.exp.invoiceNo)}) כמו` : "אותו סכום, מטבע ותאריך כמו"}
         <a href="#/trip/${x.trip.id}/expense/${x.exp.id}">${x.exp.seq ? `קבלה #${String(x.exp.seq).padStart(2, "0")}` : "הוצאה"}: <bdi>${esc(x.exp.description || x.exp.merchant)}</bdi>, ${fmtDate(x.exp.date)}, ${fmtMoney(x.exp.amount)} ${esc(x.exp.currency)}</a>
         ${x.otherTrip ? ` (בנסיעה <bdi>${esc(x.trip.name)}</bdi>)` : ""}</div>`).join("")}
       ${locked ? "" : `<div class="actions">${isNew ? "" : `<button type="button" class="btn danger small" id="dupdel">מחק את ההוצאה הזו</button>`}
@@ -387,7 +471,8 @@ async function renderExpense(tripId, eid) {
     const dd = $("#dupdel");
     if (dd) dd.onclick = () => $("#del").click();
   };
-  form.oninput = () => { calc(); showDups(); }; calc(); showDups();
+  const dates = wireDates(form);
+  form.oninput = () => { calc(); showDups(); }; form.addEventListener("datechange", showDups); calc(); showDups();
   if (e.file) showPreview($("#pv"), trip, e.file).catch(() => { $("#pv .muted").textContent = "לא ניתן להציג את הקובץ"; });
 
   const att = $("#att");
@@ -408,7 +493,9 @@ async function renderExpense(tripId, eid) {
       newFile = scan ? { blob: scan.pdf, isPdf: true, original: f.name } : { blob: isPdf ? f : await compressImage(f), isPdf, original: f.name };
       isPdf = newFile.isPdf;
       if (!form.amount.value && r.amount) form.amount.value = r.amount;
-      if (!form.date.value && r.date) form.date.value = r.date;
+      if (!form.date.value && r.date) dates.date.set(r.date);
+      if (!form.invoiceNo.value && r.invoiceNo) form.invoiceNo.value = r.invoiceNo;
+      if (!form.bizId.value && r.bizId) form.bizId.value = r.bizId;
       if (!form.merchant.value && r.merchant) form.merchant.value = r.merchant;
       e.ocr = { source: r.source, confidence: r.confidence, text: r.text.slice(0, 4000) };
       $("#pv").firstChild.replaceWith(Object.assign(document.createElement("div"), { className: "muted", textContent: f.name }));
@@ -436,7 +523,7 @@ async function renderExpense(tripId, eid) {
     const next = ev.submitter?.dataset.next;
     const f = Object.fromEntries(new FormData(form));
     Object.assign(e, { amount: parseFloat(f.amount), currency: f.currency, date: f.date, category: f.category, payment: f.payment,
-      description: f.description.trim(), merchant: f.merchant.trim(), needsReview: false });
+      description: f.description.trim(), merchant: f.merchant.trim(), invoiceNo: f.invoiceNo.trim(), bizId: f.bizId.trim().toUpperCase(), needsReview: false });
     if (e.seq == null) e.seq = trip.nextSeq++;
     if (!(e.currency in trip.rates) && e.currency !== "NIS") trip.rates[e.currency] = null;
     busy("שומר…");

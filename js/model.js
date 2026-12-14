@@ -58,6 +58,8 @@ export function newExpense(trip) {
     amount: null,
     currency: guessTripCurrency(trip),
     payment: "company",
+    invoiceNo: "",           // invoice / receipt number printed on the document
+    bizId: "",               // company number of the business (ח.פ / ע.מ / VAT)
     file: null,              // { name, mime, ref }  ref = storage-specific id
     needsReview: false,
     ocr: null,               // { source, confidence } info only
@@ -132,6 +134,26 @@ export function fmtMoney(n, digits = 2) {
   return Number(n).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
+// dd/mm/yyyy, the format of every date field in the app whatever the device or browser language
+export function fmtDateLong(iso) {
+  if (!iso) return "";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+}
+// "2/9/26", "02.09.2026", "020926", "02092026" -> "2026-09-02"; "" for empty; null if not a real date
+export function parseDateInput(str) {
+  const s = String(str || "").trim();
+  if (!s) return "";
+  let d, m, y, x;
+  if ((x = s.match(/^(\d{1,2})[\/.\-\s](\d{1,2})[\/.\-\s](\d{2}|\d{4})$/))) [, d, m, y] = x;
+  else if ((x = s.match(/^(\d{2})(\d{2})(\d{2}|\d{4})$/))) [, d, m, y] = x;
+  else return null;
+  d = +d; m = +m; y = +y; if (y < 100) y += 2000;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (y < 2000 || y > 2100 || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
 export function fmtDate(iso) {
   if (!iso) return "";
   const [y, m, d] = iso.split("-");
@@ -166,9 +188,16 @@ export function findDuplicates(trips, trip, e) {
     for (const o of t.expenses || []) {
       if (o.id === e.id || ignored.has(o.id) || (o.notDuplicateOf || []).includes(e.id)) continue;
       const sameFile = e.file?.sha && o.file?.sha && e.file.sha === o.file.sha;
+      // invoice number: the same number from the same business (or where the business number is unknown)
+      const inv = x => String(x.invoiceNo || "").replace(/[\s-]/g, "").toUpperCase();
+      const sameBiz = !e.bizId || !o.bizId || e.bizId === o.bizId;
+      const bothInv = inv(e) && inv(o);
+      const sameInvoice = bothInv && inv(e) === inv(o) && sameBiz;
+      // same amount, currency and date, unless both receipts carry different invoice numbers
       const sameData = e.amount != null && o.amount != null && Math.abs(e.amount - o.amount) < 0.005 &&
-        e.currency === o.currency && e.date && o.date && e.date === o.date;
-      if (sameFile || sameData) out.push({ trip: t, exp: o, reason: sameFile ? "file" : "data", otherTrip: t.id !== trip.id });
+        e.currency === o.currency && e.date && o.date && e.date === o.date && !(bothInv && sameBiz && inv(e) !== inv(o));
+      if (sameFile || sameInvoice || sameData)
+        out.push({ trip: t, exp: o, reason: sameFile ? "file" : sameInvoice ? "invoice" : "data", otherTrip: t.id !== trip.id });
     }
   }
   return out;
